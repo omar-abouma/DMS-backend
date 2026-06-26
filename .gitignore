@@ -1,0 +1,151 @@
+# =========================
+# PYTHON
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# =========================
+# DJANGO
+# =========================
+*.log
+*.pot
+*.pyc
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+/media/
+/static/
+/staticfiles/
+
+# =========================
+# ENVIRONMENT VARIABLES
+# =========================
+.env
+.env.local
+.env.production
+.env.development
+
+# =========================
+# SECRET KEYS & CREDENTIALS
+# =========================
+*.pem
+*.key
+*.crt
+secrets.json
+credentials.json
+
+# =========================
+# DATABASE
+# =========================
+*.sql
+*.sqlite3
+*.db
+
+# =========================
+# IDE AND EDITOR FILES
+# =========================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# =========================
+# LOGS
+# =========================
+logs/
+*.log
+*.pid
+
+# =========================
+# MEDIA FILES (User uploaded)
+# =========================
+/media/
+/media/users/
+/media/id_cards/
+/media/appeals/
+/media/location_qr/
+/media/news/
+/media/receipts/
+
+# =========================
+# STATIC FILES
+# =========================
+/static/
+/staticfiles/
+/collected_static/
+
+# =========================
+# TESTING
+# =========================
+.coverage
+htmlcov/
+.tox/
+.pytest_cache/
+.cache/
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+
+# =========================
+# CELERY
+# =========================
+celerybeat-schedule
+celerybeat.pid
+*.pid
+
+# =========================
+# RABBITMQ / REDIS
+# =========================
+*.rdb
+*.aof
+
+# =========================
+# MIGRATIONS (Optional - uncomment if you want to ignore migrations)
+# =========================
+# */migrations/*.py
+# !*/migrations/__init__.py
+
+# =========================
+# OS GENERATED FILES
+# =========================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+*.bak
+*.tmp
+
+# =========================
+# NPM / NODE (if any frontend in same repo)
+# =========================
+node_modules/
+npm-debug.log
+yarn-debug.log
+yarn-error.log
+package-lock.json
+
+# =========================
+# DOCKER
+# =========================
+*.pid
+docker-compose.override.yml
