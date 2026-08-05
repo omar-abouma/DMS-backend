@@ -1,4 +1,4 @@
-# apps/core/models.py
+# apps/core/models.py - COMPLETE CLEAN VERSION (No Declaration)
 
 from django.db import models
 from django.contrib.auth.models import AbstractUser
@@ -27,8 +27,10 @@ class User(AbstractUser):
         return f"{self.username} - {self.user_type}"
 
 
+# apps/core/models.py - TraderProfile (COMPLETE FIXED VERSION)
+
 class TraderProfile(models.Model):
-    """Trader Profile - No wallet fields"""
+    """Trader Profile - UPDATED: Fixed Levy Fields Added"""
     
     BUSINESS_TYPES = [
         ('machiga', 'Machiga (Mobile Vendor)'),
@@ -44,9 +46,9 @@ class TraderProfile(models.Model):
     ]
     
     CATEGORIES = [
-        ('A', 'Category A (1% / 500 TZS)'),
-        ('B', 'Category B (2% / 1000 TZS)'),
-        ('C', 'Category C (3% / 2000 TZS)')
+        ('A', 'Category A (500 TZS/day)'),
+        ('B', 'Category B (1000 TZS/day)'),
+        ('C', 'Category C (2000 TZS/day)')
     ]
     
     PAYMENT_MODES = [
@@ -61,7 +63,6 @@ class TraderProfile(models.Model):
     ]
     
     REGISTRATION_METHODS = [
-        ('qr', 'QR Code Scan'),
         ('self', 'Self Enter'),
         ('assisted', 'Assisted by Authority')
     ]
@@ -70,10 +71,82 @@ class TraderProfile(models.Model):
     trader_id_code = models.CharField(max_length=20, unique=True)
     business_type = models.CharField(max_length=20, choices=BUSINESS_TYPES)
     physical_setup = models.CharField(max_length=20, choices=PHYSICAL_SETUP)
+    
+    # ============================================
+    # ONE-TIME DECLARATION (Only during registration)
+    # ============================================
     estimated_sales = models.DecimalField(max_digits=12, decimal_places=2)
     location = models.CharField(max_length=200)
+    
+    # ============================================
+    # CATEGORY & FIXED LEVY
+    # ============================================
     category = models.CharField(max_length=1, choices=CATEGORIES, default='A')
+    
+    fixed_daily_levy = models.DecimalField(
+        max_digits=10, 
+        decimal_places=2, 
+        default=0,
+        help_text="Fixed daily levy based on category (500/1000/2000 TZS)"
+    )
+    fixed_monthly_levy = models.DecimalField(
+        max_digits=10, 
+        decimal_places=2, 
+        default=0,
+        help_text="Fixed monthly levy = daily_levy × 30"
+    )
+    
+    # ============================================
+    # ✅ NEW: FIXED LEVY STATISTICS
+    # ============================================
+    total_days_paid = models.IntegerField(
+        default=0,
+        help_text="Total days trader has paid"
+    )
+    total_days_excused = models.IntegerField(
+        default=0,
+        help_text="Total days trader has been excused"
+    )
+    last_payment_date = models.DateField(
+        null=True, 
+        blank=True,
+        help_text="Last date trader made a payment"
+    )
+    
+    # Current month tracking
+    current_month_days_paid = models.IntegerField(
+        default=0,
+        help_text="Days paid in current month"
+    )
+    current_month_days_excused = models.IntegerField(
+        default=0,
+        help_text="Days excused in current month"
+    )
+    current_month_year = models.IntegerField(
+        null=True, 
+        blank=True,
+        help_text="Year of current month tracking"
+    )
+    current_month_month = models.IntegerField(
+        null=True, 
+        blank=True,
+        help_text="Month of current month tracking"
+    )
+    
+    # ============================================
+    # DEPRECATED FIELDS (Keep for compatibility)
+    # ============================================
+    missed_days = models.IntegerField(default=0)
+    excused_days = models.IntegerField(default=0)
+    
+    # ============================================
+    # PAYMENT MODE
+    # ============================================
     payment_mode = models.CharField(max_length=10, choices=PAYMENT_MODES, default='daily')
+    
+    # ============================================
+    # STATUS & REGISTRATION
+    # ============================================
     registration_date = models.DateField(auto_now_add=True)
     status = models.CharField(max_length=10, choices=STATUS, default='active')
     receive_reminders = models.BooleanField(default=True)
@@ -81,7 +154,6 @@ class TraderProfile(models.Model):
     registration_method = models.CharField(max_length=10, choices=REGISTRATION_METHODS, default='self')
     reminder_preferences = models.JSONField(default=dict)
     
-    # ==== ZONE FIELD ====
     assigned_zone = models.CharField(
         max_length=100, 
         null=True, 
@@ -99,7 +171,57 @@ class TraderProfile(models.Model):
     
     def __str__(self):
         return f"{self.trader_id_code} - {self.user.full_name}"
-
+    
+    def get_current_levy(self):
+        """Get current levy based on payment mode"""
+        if self.payment_mode == 'daily':
+            return self.fixed_daily_levy
+        return self.fixed_monthly_levy
+    
+    def get_levy_display(self):
+        """Get formatted levy for display"""
+        if self.payment_mode == 'daily':
+            return f"{self.fixed_daily_levy:,.0f} TZS/day"
+        return f"{self.fixed_monthly_levy:,.0f} TZS/month"
+    
+    def update_fixed_levy(self):
+        """Update fixed levy based on category"""
+        levy_map = {'A': 500, 'B': 1000, 'C': 2000}
+        daily = levy_map.get(self.category, 500)
+        self.fixed_daily_levy = daily
+        self.fixed_monthly_levy = daily * 30
+        self.save()
+    
+    def reset_monthly_counter(self):
+        """Reset monthly counters if month has changed"""
+        today = timezone.now().date()
+        if (self.current_month_year != today.year or 
+            self.current_month_month != today.month):
+            self.current_month_days_paid = 0
+            self.current_month_days_excused = 0
+            self.current_month_year = today.year
+            self.current_month_month = today.month
+            self.save()
+    
+    def get_monthly_completion(self):
+        """Get monthly completion percentage"""
+        days_in_month = 30
+        total_covered = self.current_month_days_paid + self.current_month_days_excused
+        return round((total_covered / days_in_month) * 100, 2) if days_in_month > 0 else 0
+    
+    def get_monthly_status(self):
+        """Get monthly payment status"""
+        days_in_month = 30
+        total_covered = self.current_month_days_paid + self.current_month_days_excused
+        
+        if self.current_month_days_paid >= days_in_month:
+            return 'completed'
+        elif total_covered >= days_in_month:
+            return 'completed_with_excuses'
+        elif self.current_month_days_paid > 0:
+            return 'partial'
+        else:
+            return 'pending'
 
 class AuthorityProfile(models.Model):
     """Authority Staff Profile - Fully Flexible Permissions"""
@@ -107,13 +229,14 @@ class AuthorityProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='authority_profile')
     employee_id = models.CharField(max_length=50, unique=True)
     full_name = models.CharField(max_length=100)
+    
     email = models.EmailField()
-    phone_number = models.CharField(max_length=20, null=True, blank=True)
+    phone_number = models.CharField(max_length=20)
+    
     role_title = models.CharField(max_length=100, blank=True)
     department = models.CharField(max_length=100, blank=True)
     permissions = models.JSONField(default=list)
     
-    # ==== ZONE FIELD ====
     assigned_zone = models.CharField(
         max_length=100, 
         null=True, 
@@ -203,8 +326,6 @@ class IDCard(models.Model):
     card_number = models.CharField(max_length=50, unique=True)
     qr_code = models.ImageField(upload_to='id_cards/qr/', null=True, blank=True)
     card_pdf = models.FileField(upload_to='id_cards/pdfs/', null=True, blank=True)
-    
-    # ADD THESE TWO NEW FIELDS
     front_image = models.ImageField(upload_to='id_cards/front/', null=True, blank=True)
     back_image = models.ImageField(upload_to='id_cards/back/', null=True, blank=True)
     
@@ -221,159 +342,9 @@ class IDCard(models.Model):
         return f"ID Card: {self.card_number} - {self.trader.trader_id_code}"
 
 
-class InAppNotification(models.Model):
-    """In-App Notification Model"""
-    NOTIFICATION_TYPES = [
-        ('info', 'Information'),
-        ('success', 'Success'),
-        ('warning', 'Warning'),
-        ('error', 'Error')
-    ]
-    
-    RECIPIENT_TYPES = [
-        ('trader', 'Trader'),
-        ('authority', 'Authority')
-    ]
-    
-    recipient_type = models.CharField(max_length=20, choices=RECIPIENT_TYPES)
-    recipient_id = models.IntegerField()
-    title = models.CharField(max_length=200)
-    message = models.TextField()
-    notification_type = models.CharField(max_length=20, choices=NOTIFICATION_TYPES, default='info')
-    is_read = models.BooleanField(default=False)
-    action_url = models.CharField(max_length=500, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    read_at = models.DateTimeField(null=True, blank=True)
-    
-    class Meta:
-        db_table = 'in_app_notifications'
-        ordering = ['-created_at']
-    
-    def __str__(self):
-        return f"{self.title} - {self.recipient_type}:{self.recipient_id}"
-
-
-class SystemConfig(models.Model):
-    """System Configuration - For flexibility"""
-    config_key = models.CharField(max_length=100, unique=True)
-    config_value = models.JSONField()
-    description = models.TextField()
-    is_active = models.BooleanField(default=True)
-    updated_by = models.ForeignKey(AuthorityProfile, on_delete=models.SET_NULL, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        db_table = 'system_configs'
-    
-    def __str__(self):
-        return f"{self.config_key}: {self.config_value}"
-
-
-# ============================================================================
-# STAFF COMMUNICATION MODELS
-# ============================================================================
-
-class StaffTask(models.Model):
-    """Task assigned to authority staff"""
-    PRIORITY = [('low', 'Low'), ('medium', 'Medium'), ('high', 'High'), ('urgent', 'Urgent')]
-    STATUS = [('pending', 'Pending'), ('in_progress', 'In Progress'), ('completed', 'Completed'), ('cancelled', 'Cancelled'), ('overdue', 'Overdue')]
-    
-    title = models.CharField(max_length=200)
-    description = models.TextField()
-    assigned_to = models.ForeignKey(AuthorityProfile, on_delete=models.CASCADE, related_name='assigned_tasks')
-    assigned_by = models.ForeignKey(AuthorityProfile, on_delete=models.CASCADE, related_name='created_tasks')
-    priority = models.CharField(max_length=10, choices=PRIORITY, default='medium')
-    status = models.CharField(max_length=20, choices=STATUS, default='pending')
-    due_date = models.DateTimeField()
-    completed_at = models.DateTimeField(null=True, blank=True)
-    notes = models.TextField(blank=True)
-    attachment = models.FileField(upload_to='tasks/attachments/', null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        db_table = 'staff_tasks'
-        ordering = ['-priority', 'due_date']
-    
-    def __str__(self):
-        return f"Task: {self.title} - Assigned to {self.assigned_to.full_name}"
-
-
-class StaffMessage(models.Model):
-    """Internal message between authority staff"""
-    MESSAGE_TYPES = [('direct', 'Direct Message'), ('group', 'Group Message'), ('broadcast', 'Broadcast'), ('alert', 'Alert')]
-    
-    sender = models.ForeignKey(AuthorityProfile, on_delete=models.CASCADE, related_name='sent_messages')
-    receiver = models.ForeignKey(AuthorityProfile, on_delete=models.CASCADE, null=True, blank=True, related_name='received_messages')
-    receiver_role = models.CharField(max_length=50, null=True, blank=True)
-    receiver_zone = models.CharField(max_length=100, null=True, blank=True)
-    message_type = models.CharField(max_length=20, choices=MESSAGE_TYPES, default='direct')
-    subject = models.CharField(max_length=200)
-    message = models.TextField()
-    is_read = models.BooleanField(default=False)
-    read_at = models.DateTimeField(null=True, blank=True)
-    is_urgent = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-    
-    class Meta:
-        db_table = 'staff_messages'
-        ordering = ['-created_at']
-    
-    def __str__(self):
-        return f"Message from {self.sender.full_name}: {self.subject}"
-
-
-class StaffActivityLog(models.Model):
-    """Log of all staff activities"""
-    ACTION_TYPES = [('login', 'Login'), ('logout', 'Logout'), ('view', 'View'), ('create', 'Create'), ('edit', 'Edit'), ('delete', 'Delete'), ('verify', 'Verify'), ('approve', 'Approve'), ('reject', 'Reject'), ('override', 'Override')]
-    
-    staff = models.ForeignKey(AuthorityProfile, on_delete=models.CASCADE, related_name='activities')
-    action_type = models.CharField(max_length=20, choices=ACTION_TYPES)
-    action_description = models.TextField()
-    affected_entity = models.CharField(max_length=100, blank=True)
-    affected_id = models.IntegerField(null=True, blank=True)
-    ip_address = models.GenericIPAddressField(null=True, blank=True)
-    user_agent = models.TextField(blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    
-    class Meta:
-        db_table = 'staff_activity_logs'
-        ordering = ['-created_at']
-    
-    def __str__(self):
-        return f"{self.staff.full_name} - {self.action_type} - {self.created_at}"
-
-
-# apps/core/models.py - Replace StaffZone and Zone models
-
-class StaffZone(models.Model):
-    """Zones for assigning authority staff and traders (Legacy)"""
-    name = models.CharField(max_length=100, unique=True)
-    code = models.CharField(max_length=20, unique=True)
-    description = models.TextField(blank=True)
-    supervisor = models.ForeignKey(
-        AuthorityProfile, 
-        on_delete=models.SET_NULL, 
-        null=True, 
-        blank=True, 
-        related_name='staff_zones_supervised'  # ← FIXED: Unique related_name
-    )
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        db_table = 'staff_zones'
-        ordering = ['name']
-    
-    def __str__(self):
-        return self.name
-
-
-# ============================================================================
+# ============================================
 # ZONE WITH LOCATION MAPPING - MAIN ZONE SYSTEM
-# ============================================================================
+# ============================================
 
 class Zone(models.Model):
     """
@@ -392,88 +363,35 @@ class Zone(models.Model):
         unique=True,
         help_text="Zone code (e.g., ZN-A, ZN-B)"
     )
-    description = models.TextField(
-        blank=True,
-        help_text="Description of the zone area"
-    )
+    description = models.TextField(blank=True)
     
-    # Location coverage - list of streets/areas in this zone
     covered_areas = models.JSONField(
         default=list,
         blank=True,
         help_text="List of streets, markets, and areas in this zone for auto-assignment"
     )
     
-    # Region and District mapping (for Unguja)
-    region = models.CharField(
-        max_length=100, 
-        blank=True,
-        help_text="Region name (e.g., Mjini Magharibi, Kaskazini Ungunja, Kusini Ungunja)"
-    )
-    district = models.CharField(
-        max_length=100, 
-        blank=True,
-        help_text="District name (e.g., Magharibi A, Kaskazini A, Kati)"
-    )
-    shehia_count = models.IntegerField(
-        default=0,
-        help_text="Number of shehias/areas in this zone"
-    )
+    region = models.CharField(max_length=100, blank=True)
+    district = models.CharField(max_length=100, blank=True)
+    shehia_count = models.IntegerField(default=0)
     
-    # Geo-location data (optional - for map visualization)
-    center_lat = models.DecimalField(
-        max_digits=10, 
-        decimal_places=7, 
-        null=True, 
-        blank=True,
-        help_text="Center latitude for map display"
-    )
-    center_lng = models.DecimalField(
-        max_digits=10, 
-        decimal_places=7, 
-        null=True, 
-        blank=True,
-        help_text="Center longitude for map display"
-    )
-    boundary_coordinates = models.JSONField(
-        default=dict, 
-        blank=True,
-        help_text="Polygon coordinates for zone boundary on map"
-    )
+    center_lat = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
+    center_lng = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
+    boundary_coordinates = models.JSONField(default=dict, blank=True)
     
-    # Assignment
     supervisor = models.ForeignKey(
         'AuthorityProfile', 
         on_delete=models.SET_NULL, 
         null=True, 
         blank=True, 
-        related_name='zones_supervised',  # ← FIXED: Unique related_name
-        help_text="Supervisor responsible for this zone"
+        related_name='zones_supervised'
     )
-    is_active = models.BooleanField(
-        default=True,
-        help_text="Whether this zone is active for trader assignment"
-    )
-    display_order = models.IntegerField(
-        default=0,
-        help_text="Order for display in dropdowns"
-    )
+    is_active = models.BooleanField(default=True)
+    display_order = models.IntegerField(default=0)
     
-    # Statistics (cached for performance)
-    trader_count = models.IntegerField(
-        default=0,
-        help_text="Number of traders in this zone"
-    )
-    staff_count = models.IntegerField(
-        default=0,
-        help_text="Number of staff assigned to this zone"
-    )
-    
-    # Is this the default zone for unknown locations?
-    is_default = models.BooleanField(
-        default=False,
-        help_text="If True, this zone is used as default when location doesn't match any zone"
-    )
+    trader_count = models.IntegerField(default=0)
+    staff_count = models.IntegerField(default=0)
+    is_default = models.BooleanField(default=False)
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -487,30 +405,18 @@ class Zone(models.Model):
         return self.name
     
     def get_traders(self):
-        """Get all traders in this zone"""
         return TraderProfile.objects.filter(assigned_zone=self.name)
     
     def get_staff(self):
-        """Get all staff assigned to this zone"""
         return AuthorityProfile.objects.filter(assigned_zone=self.name)
     
     def update_counts(self):
-        """Update cached counts"""
         self.trader_count = self.get_traders().count()
         self.staff_count = self.get_staff().count()
         self.shehia_count = len(self.covered_areas) if self.covered_areas else 0
         self.save(update_fields=['trader_count', 'staff_count', 'shehia_count'])
     
     def is_location_in_zone(self, location):
-        """
-        Check if a location belongs to this zone.
-        
-        Args:
-            location (str): The location/street name to check
-            
-        Returns:
-            bool: True if the location matches this zone's covered areas
-        """
         if not location or not self.covered_areas:
             return False
         
@@ -519,30 +425,18 @@ class Zone(models.Model):
             if not area:
                 continue
             area_lower = area.lower().strip()
-            # Check if area is in location OR location is in area
             if area_lower in location_lower or location_lower in area_lower:
                 return True
         return False
     
     def save(self, *args, **kwargs):
-        """Override save to ensure only one default zone exists"""
         if self.is_default:
-            # If this zone is set as default, remove default from all other zones
             Zone.objects.filter(is_default=True).exclude(pk=self.pk).update(is_default=False)
         super().save(*args, **kwargs)
 
 
-# ============================================================================
-# ZONE ASSIGNMENT LOG
-# ============================================================================
-
-# apps/core/models.py - ZoneAssignmentLog (unchanged, but included for completeness)
-
 class ZoneAssignmentLog(models.Model):
-    """
-    Log of zone assignments for audit and debugging.
-    Tracks who changed what zone and when.
-    """
+    """Log of zone assignments for audit and debugging"""
     
     ASSIGNMENT_METHODS = [
         ('auto', 'Automatic - System assigned'),
@@ -553,51 +447,14 @@ class ZoneAssignmentLog(models.Model):
         ('registration', 'Registration - Assigned during signup'),
     ]
     
-    trader = models.ForeignKey(
-        'TraderProfile', 
-        on_delete=models.CASCADE, 
-        related_name='zone_assignments',
-        help_text="Trader whose zone was assigned/changed"
-    )
-    old_zone = models.CharField(
-        max_length=100, 
-        null=True, 
-        blank=True,
-        help_text="Previous zone name"
-    )
-    new_zone = models.CharField(
-        max_length=100,
-        help_text="New zone name"
-    )
-    assigned_by = models.ForeignKey(
-        'AuthorityProfile', 
-        on_delete=models.SET_NULL, 
-        null=True, 
-        blank=True,
-        related_name='zone_assignments_made',
-        help_text="Who performed the assignment (Authority staff)"
-    )
-    assignment_method = models.CharField(
-        max_length=20, 
-        choices=ASSIGNMENT_METHODS, 
-        default='auto',
-        help_text="How the assignment was made"
-    )
-    reason = models.TextField(
-        blank=True,
-        help_text="Reason for the assignment/change"
-    )
-    location_used = models.CharField(
-        max_length=200, 
-        null=True, 
-        blank=True,
-        help_text="Location that was used for auto-assignment"
-    )
-    ip_address = models.GenericIPAddressField(
-        null=True, 
-        blank=True,
-        help_text="IP address of the user who made the change"
-    )
+    trader = models.ForeignKey(TraderProfile, on_delete=models.CASCADE, related_name='zone_assignments')
+    old_zone = models.CharField(max_length=100, null=True, blank=True)
+    new_zone = models.CharField(max_length=100)
+    assigned_by = models.ForeignKey(AuthorityProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='zone_assignments_made')
+    assignment_method = models.CharField(max_length=20, choices=ASSIGNMENT_METHODS, default='auto')
+    reason = models.TextField(blank=True)
+    location_used = models.CharField(max_length=200, null=True, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     
     class Meta:
@@ -610,9 +467,9 @@ class ZoneAssignmentLog(models.Model):
         return f"{trader_info} → {self.new_zone} ({self.get_assignment_method_display()})"
 
 
-# ============================================================================
+# ============================================
 # AUTHORITY SETTINGS MODELS - Dynamic Configuration
-# ============================================================================
+# ============================================
 
 class LevyCategory(models.Model):
     """Dynamic Levy Categories - Authority can create/edit/delete"""
@@ -650,7 +507,7 @@ class PenaltyConfig(models.Model):
     
     category = models.OneToOneField(LevyCategory, on_delete=models.CASCADE, related_name='penalty_config')
     penalty_type = models.CharField(max_length=10, choices=PENALTY_TYPES, default='percentage')
-    penalty_value = models.DecimalField(max_digits=5, decimal_places=2, help_text="10 for 10% or fixed amount")
+    penalty_value = models.DecimalField(max_digits=5, decimal_places=2)
     min_penalty = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     max_penalty = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     is_active = models.BooleanField(default=True)
@@ -681,7 +538,7 @@ class PaymentMode(models.Model):
     code = models.CharField(max_length=20, unique=True)
     name = models.CharField(max_length=50)
     description = models.TextField(blank=True)
-    interval_days = models.IntegerField(null=True, blank=True, help_text="For custom modes, days between payments")
+    interval_days = models.IntegerField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     is_default = models.BooleanField(default=False)
     allow_switch = models.BooleanField(default=True)
@@ -697,14 +554,8 @@ class PaymentMode(models.Model):
     def calculate_period_amount(self, monthly_levy):
         if self.code == 'daily':
             return monthly_levy / 30
-        elif self.code == 'weekly':
-            return monthly_levy * 12 / 52
         elif self.code == 'monthly':
             return monthly_levy
-        elif self.code == 'quarterly':
-            return monthly_levy * 3
-        elif self.code == 'yearly':
-            return monthly_levy * 12
         elif self.interval_days:
             return monthly_levy * self.interval_days / 30
         return monthly_levy
@@ -712,24 +563,3 @@ class PaymentMode(models.Model):
     def __str__(self):
         return self.name
 
-
-class DeclarationSettings(models.Model):
-    """Global declaration settings - Only one instance"""
-    start_day = models.IntegerField(default=25)
-    end_day = models.IntegerField(default=30)
-    grace_days = models.IntegerField(default=5)
-    allow_late_declaration = models.BooleanField(default=True)
-    updated_by = models.ForeignKey(AuthorityProfile, on_delete=models.SET_NULL, null=True, blank=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        db_table = 'declaration_settings'
-        verbose_name_plural = 'Declaration Settings'
-    
-    def save(self, *args, **kwargs):
-        if not self.pk and DeclarationSettings.objects.exists():
-            raise ValueError("Only one DeclarationSettings instance can exist")
-        super().save(*args, **kwargs)
-    
-    def __str__(self):
-        return f"Declaration: {self.start_day}-{self.end_day} of month"

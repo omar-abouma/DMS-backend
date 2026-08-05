@@ -1,4 +1,5 @@
-# apps/trading/views.py - COMPLETE CORRECTED FILE
+# apps/trading/views.py - COMPLETE CLEAN VERSION
+# PURE FIXED LEVY SYSTEM - NO DECLARATION
 
 import uuid
 import re
@@ -18,17 +19,17 @@ from django.http import HttpResponse
 from django.core.files.base import ContentFile
 from django.conf import settings
 from apps.core.renderers import PDFRenderer
+from apps.management.models import NotificationLog
 
-from apps.core.models import TraderProfile, AuthorityProfile, PaymentMode, InAppNotification
+from apps.core.models import TraderProfile, AuthorityProfile, PaymentMode
 from apps.core.permissions import IsAuthority, HasPermission
 from apps.core.services import NotificationService
-from .models import Payment, Declaration, DigitalReceipt, TransactionLog, DeclarationHistory, PaymentSchedule, DailyPaymentRecord
+from .models import Payment, DigitalReceipt, TransactionLog, Excuse
 from .serializers import (
     PaymentInitiateSerializer, PaymentConfirmSerializer, PaymentHistorySerializer,
-    DeclarationSubmitSerializer, DeclarationHistorySerializer, DigitalReceiptSerializer,
-    DeclarationDetailSerializer, PaymentScheduleSerializer, DailyPaymentRecordSerializer
+    DigitalReceiptSerializer
 )
-from .services import LevypesaService, DeclarationService, ReceiptService, GoldenRuleService, EmailService
+from .services import LevypesaService, ReceiptService, EmailService
 
 
 # Helper function to convert Decimal for JSON serialization
@@ -44,23 +45,24 @@ def convert_decimal_for_json(obj):
     return obj
 
 
-# ============================================================================
-# PAYMENT VIEWS
-# ============================================================================
+# apps/trading/views.py - InitiatePaymentView (SIMPLEST FIX)
 
 class InitiatePaymentView(APIView):
-    """Initiate payment - POST /api/v1/payment/initiate/"""
+    """
+    Initiate payment - POST /api/v1/payment/initiate/
+    """
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
+        # Check if user is a trader
         if request.user.user_type != 'trader':
             return Response({
                 'success': False,
                 'error': 'Only traders can initiate payments'
             }, status=status.HTTP_403_FORBIDDEN)
         
+        # Validate request data
         serializer = PaymentInitiateSerializer(data=request.data)
-        
         if not serializer.is_valid():
             return Response({
                 'success': False,
@@ -69,58 +71,122 @@ class InitiatePaymentView(APIView):
         
         amount = serializer.validated_data['amount']
         phone_number = serializer.validated_data.get('phone_number', request.user.phone_number)
-        reference = f"DMS-ORDER-{int(timezone.now().timestamp())}"
         
-        # ========== NEW: Get current declaration for this trader ==========
+        # Generate reference
+        reference = f"DMS-{request.user.trader_profile.trader_id_code}-{int(timezone.now().timestamp())}"
         today = timezone.now().date()
-        current_month = today.month
-        current_year = today.year
-        declaration = Declaration.objects.filter(
-            trader=request.user.trader_profile,
-            month=current_month,
-            year=current_year
-        ).first()
-        # ==================================================================
         
+        # ============================================
+        # ✅ STEP 1: ONLY block if ALREADY COMPLETED
+        # ============================================
+        completed_payment = Payment.objects.filter(
+            trader=request.user.trader_profile,
+            payment_for_date=today,
+            status='completed'
+        ).first()
+        
+        if completed_payment:
+            return Response({
+                'success': False,
+                'error': 'You have already paid for today. Thank you!'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # ============================================
+        # ✅ STEP 2: DELETE ALL PENDING PAYMENTS IMMEDIATELY
+        # ============================================
+        # Delete ALL pending payments for today (allow immediate retry)
+        pending_payments = Payment.objects.filter(
+            trader=request.user.trader_profile,
+            payment_for_date=today,
+            status='pending'
+        )
+        pending_count = pending_payments.count()
+        if pending_count > 0:
+            pending_payments.delete()
+            print(f"✅ Deleted {pending_count} pending payments for trader {request.user.trader_profile.id}")
+        
+        # ============================================
+        # ✅ STEP 3: Delete failed payments
+        # ============================================
+        failed_payments = Payment.objects.filter(
+            trader=request.user.trader_profile,
+            payment_for_date=today,
+            status='failed'
+        )
+        failed_count = failed_payments.count()
+        if failed_count > 0:
+            failed_payments.delete()
+            print(f"✅ Deleted {failed_count} failed payments for trader {request.user.trader_profile.id}")
+        
+        # ============================================
+        # ✅ STEP 4: Validate amount
+        # ============================================
+        expected_amount = request.user.trader_profile.fixed_daily_levy
+        if Decimal(str(amount)) != expected_amount:
+            return Response({
+                'success': False,
+                'error': f'Invalid amount. Expected {expected_amount} TZS',
+                'expected_amount': float(expected_amount)
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # ============================================
+        # ✅ STEP 5: Create NEW payment record
+        # ============================================
         payment = Payment.objects.create(
             trader=request.user.trader_profile,
             amount=amount,
             reference=reference,
             status='pending',
-            declaration=declaration  # <-- Link to declaration
+            payment_for_date=today
         )
         
-        # If daily mode, also store which day this payment is for
-        if declaration and request.user.trader_profile.payment_mode == 'daily':
-            payment.payment_for_date = today
-            payment.save()
-        
-        levypesa = LevypesaService()
-        result = levypesa.initiate_payment(amount, phone_number, reference)
-        
-        if result.get('success'):
-            payment.transaction_id = result.get('transaction_id')
-            payment.checkout_id = result.get('checkout_id')
-            payment.save()
+        # ============================================
+        # ✅ STEP 6: Initiate with Levypesa
+        # ============================================
+        try:
+            levypesa = LevypesaService()
+            result = levypesa.initiate_payment(amount, phone_number, reference)
             
-            return Response({
-                'success': True,
-                'transaction_id': result.get('transaction_id'),
-                'checkout_id': result.get('checkout_id'),
-                'payment_url': result.get('payment_url'),
-                'reference': reference
-            }, status=status.HTTP_200_OK)
-        else:
+            if result.get('success'):
+                payment.transaction_id = result.get('transaction_id')
+                payment.checkout_id = result.get('checkout_id')
+                payment.save()
+                
+                return Response({
+                    'success': True,
+                    'transaction_id': result.get('transaction_id'),
+                    'checkout_id': result.get('checkout_id'),
+                    'payment_url': result.get('payment_url'),
+                    'reference': reference
+                }, status=status.HTTP_200_OK)
+            else:
+                # Payment initiation failed - mark as failed
+                payment.status = 'failed'
+                payment.save()
+                return Response({
+                    'success': False,
+                    'error': result.get('error', 'Payment initiation failed')
+                }, status=status.HTTP_400_BAD_REQUEST)
+                
+        except Exception as e:
+            # Something went wrong - mark as failed
             payment.status = 'failed'
             payment.save()
             return Response({
                 'success': False,
-                'error': result.get('error', 'Payment initiation failed')
-            }, status=status.HTTP_400_BAD_REQUEST)
-
+                'error': str(e)
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class ConfirmPaymentView(APIView):
-    """Confirm payment - POST /api/v1/payment/confirm/"""
+    """
+    Confirm payment - POST /api/v1/payment/confirm/
+    
+    Request body:
+    {
+        "checkout_id": "CHKT_xxxxx",
+        "pin": "1234"
+    }
+    """
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -142,13 +208,14 @@ class ConfirmPaymentView(APIView):
         pin = serializer.validated_data['pin']
         
         try:
-            payment = Payment.objects.get(checkout_id=checkout_id)
+            payment = Payment.objects.get(checkout_id=checkout_id, trader=request.user.trader_profile)
         except Payment.DoesNotExist:
             return Response({
                 'success': False,
                 'error': 'Payment not found for this checkout_id'
             }, status=status.HTTP_404_NOT_FOUND)
         
+        # Confirm with Levypesa
         levypesa = LevypesaService()
         result = levypesa.confirm_payment(checkout_id, pin)
         
@@ -173,44 +240,39 @@ class ConfirmPaymentView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
 
-# apps/trading/views.py - Update PaymentStatusView
-
 class PaymentStatusView(APIView):
-    """Check payment status - GET /api/v1/payment/status/<checkout_id>/"""
+    """
+    Check payment status - GET /api/v1/payment/status/<checkout_id>/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request, checkout_id):
         try:
             payment = Payment.objects.get(checkout_id=checkout_id)
             
-            # Prepare response data
             response_data = {
                 'status': payment.status,
                 'amount': float(payment.amount)
             }
             
-            # If payment is completed, try to get the receipt number
             if payment.status == 'completed':
                 try:
-                    # Look for receipt associated with this payment
                     receipt = DigitalReceipt.objects.filter(payment=payment).first()
                     if receipt:
                         response_data['receipt_number'] = receipt.receipt_number
-                        print(f"[PaymentStatus] Found receipt: {receipt.receipt_number} for checkout: {checkout_id}")
-                    else:
-                        # Receipt might still be generating, log for debugging
-                        print(f"[PaymentStatus] Payment completed but receipt not found yet for checkout: {checkout_id}")
                 except Exception as e:
                     print(f"[PaymentStatus] Error fetching receipt: {e}")
             
-            print(f"[PaymentStatus] Returning status: {payment.status} for checkout: {checkout_id}")
             return Response(response_data, status=200)
             
         except Payment.DoesNotExist:
             return Response({'status': 'not_found'}, status=404)
 
+
 class TodayPaymentStatusView(APIView):
-    """Check if trader has paid today - GET /api/v1/payment/today-status/"""
+    """
+    Check if trader has paid today - GET /api/v1/payment/today-status/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -222,19 +284,104 @@ class TodayPaymentStatusView(APIView):
         
         trader = request.user.trader_profile
         today = timezone.now().date()
-        today_start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
-        today_end = timezone.make_aware(datetime.combine(today, datetime.max.time()))
         
-        has_paid = Payment.objects.filter(
+        has_paid = Payment.has_paid_on_date(trader, today)
+        
+        # Check if trader has an approved excuse for today
+        excuse = Excuse.objects.filter(
             trader=trader,
-            status='completed',
-            payment_date__range=(today_start, today_end)
-        ).exists()
+            excuse_date=today,
+            status__in=['approved', 'auto_approved']
+        ).first()
+        
+        pending_excuse = Excuse.objects.filter(
+            trader=trader,
+            excuse_date=today,
+            status='pending'
+        ).first()
+        
+        if has_paid:
+            status_text = 'paid'
+            message = 'You have paid for today'
+        elif excuse:
+            status_text = 'excused'
+            message = f'You are excused for today ({excuse.get_excuse_type_display()})'
+        elif pending_excuse:
+            status_text = 'pending_excuse'
+            message = 'Your excuse request is pending review'
+        else:
+            status_text = 'pending'
+            message = 'You have not paid for today'
         
         return Response({
             'success': True,
             'has_paid': has_paid,
+            'status': status_text,
+            'message': message,
+            'amount': float(trader.fixed_daily_levy) if not has_paid else 0,
+            'excuse_details': {
+                'type': excuse.excuse_type if excuse else None,
+                'reason': excuse.reason if excuse else None,
+            } if excuse or pending_excuse else None
         }, status=200)
+
+
+class MonthlyPaymentStatusView(APIView):
+    """
+    Get monthly payment status - GET /api/v1/payment/monthly-status/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can view payment status'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        trader = request.user.trader_profile
+        today = timezone.now().date()
+        month_start = today.replace(day=1)
+        
+        # Count paid days this month
+        days_paid = Payment.objects.filter(
+            trader=trader,
+            status='completed',
+            payment_for_date__gte=month_start,
+            payment_for_date__lte=today
+        ).count()
+        
+        # Count excused days this month
+        days_excused = Excuse.objects.filter(
+            trader=trader,
+            status__in=['approved', 'auto_approved'],
+            excuse_date__gte=month_start,
+            excuse_date__lte=today
+        ).count()
+        
+        # Total days in month
+        if today.month == 12:
+            next_month = today.replace(year=today.year + 1, month=1, day=1)
+        else:
+            next_month = today.replace(month=today.month + 1, day=1)
+        days_in_month = (next_month - month_start).days
+        
+        total_covered = days_paid + days_excused
+        remaining = days_in_month - total_covered
+        
+        return Response({
+            'success': True,
+            'data': {
+                'days_paid': days_paid,
+                'days_excused': days_excused,
+                'days_in_month': days_in_month,
+                'days_remaining': remaining,
+                'completion_percentage': round((total_covered / days_in_month) * 100, 2) if days_in_month > 0 else 0,
+                'total_amount_paid': float(days_paid * trader.fixed_daily_levy),
+                'expected_amount': float(days_in_month * trader.fixed_daily_levy),
+                'status': 'completed' if total_covered >= days_in_month else 'pending' if total_covered == 0 else 'partial'
+            }
+        }, status=status.HTTP_200_OK)
 
 
 # ============================================================================
@@ -242,6 +389,9 @@ class TodayPaymentStatusView(APIView):
 # ============================================================================
 
 class PaymentHistoryView(APIView):
+    """
+    Get payment history - GET /api/v1/payment/history/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -328,6 +478,9 @@ class PaymentHistoryView(APIView):
 # ============================================================================
 
 class AuthorityPaymentListView(APIView):
+    """
+    Get all payments (Authority) - GET /api/v1/authority/payments/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -382,6 +535,7 @@ class AuthorityPaymentListView(APIView):
             payment_data.append({
                 'id': payment.id,
                 'payment_date': payment.payment_date,
+                'payment_for_date': payment.payment_for_date,
                 'amount': float(payment.amount),
                 'payment_method': payment.payment_method,
                 'receipt_number': payment.receipt_number,
@@ -410,6 +564,9 @@ class AuthorityPaymentListView(APIView):
 
 
 class AuthorityPaymentDetailView(APIView):
+    """
+    Get payment details (Authority) - GET /api/v1/authority/payments/<payment_id>/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request, payment_id):
@@ -448,8 +605,6 @@ class AuthorityPaymentDetailView(APIView):
             }, status=status.HTTP_403_FORBIDDEN)
         
         receipt = DigitalReceipt.objects.filter(payment=payment).first()
-        
-        # Get trader user
         trader_user = payment.trader.user
         
         return Response({
@@ -457,6 +612,7 @@ class AuthorityPaymentDetailView(APIView):
             'payment': {
                 'id': payment.id,
                 'payment_date': payment.payment_date,
+                'payment_for_date': payment.payment_for_date,
                 'amount': float(payment.amount),
                 'receipt_number': receipt.receipt_number if receipt else None,
                 'status': payment.status,
@@ -464,16 +620,12 @@ class AuthorityPaymentDetailView(APIView):
                 'transaction_id': payment.transaction_id,
                 'reference': getattr(payment, 'reference', None),
                 'payment_method': payment.payment_method,
-                
-                # Trader information - Flattened for frontend compatibility
                 'trader_name': trader_user.full_name or trader_user.get_full_name() or trader_user.username,
                 'trader_id': payment.trader.trader_id_code,
                 'trader_phone': trader_user.phone_number,
                 'trader_email': trader_user.email,
                 'trader_category': payment.trader.category,
                 'trader_business_type': payment.trader.business_type,
-                
-                # Nested trader object (for backward compatibility)
                 'trader': {
                     'id': payment.trader.id,
                     'trader_id': payment.trader.trader_id_code,
@@ -481,23 +633,16 @@ class AuthorityPaymentDetailView(APIView):
                     'phone_number': trader_user.phone_number,
                     'business_type': payment.trader.business_type,
                     'category': payment.trader.category,
-                    'user': {
-                        'full_name': trader_user.full_name,
-                        'phone_number': trader_user.phone_number,
-                        'email': trader_user.email,
-                        'username': trader_user.username,
-                    }
                 },
-                
-                # Notification status - Set defaults based on receipt existence
                 'receipt_sent': bool(receipt),
-                'sms_sent': True if receipt else False,  # Update this based on actual SMS status
-                'email_sent': True if receipt else False,  # Update this based on actual email status
             }
         }, status=status.HTTP_200_OK)
 
 
 class VerifyPaymentView(APIView):
+    """
+    Verify payment by receipt number (Authority) - POST /api/v1/payment/verify/
+    """
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -551,6 +696,7 @@ class VerifyPaymentView(APIView):
                 'id': payment.id,
                 'amount': float(payment.amount),
                 'payment_date': payment.payment_date,
+                'payment_for_date': payment.payment_for_date,
                 'status': payment.status,
                 'trader_name': payment.trader.user.full_name,
                 'trader_id': payment.trader.trader_id_code,
@@ -559,239 +705,16 @@ class VerifyPaymentView(APIView):
 
 
 # ============================================================================
-# DECLARATION VIEWS
-# ============================================================================
-
-class SubmitDeclarationView(APIView):
-    permission_classes = [IsAuthenticated]
-    
-    def post(self, request):
-        if request.user.user_type != 'trader':
-            return Response({
-                'success': False,
-                'error': 'Only traders can submit declarations'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        serializer = DeclarationSubmitSerializer(data=request.data)
-        
-        if not serializer.is_valid():
-            return Response({
-                'success': False,
-                'errors': serializer.errors
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        month = serializer.validated_data['month']
-        year = serializer.validated_data['year']
-        declared_sales = serializer.validated_data['declared_sales']
-        days_in_month = serializer.validated_data['days_in_month']
-        
-        trader = request.user.trader_profile
-        
-        existing_declaration = Declaration.objects.filter(
-            trader=trader,
-            month=month,
-            year=year
-        ).first()
-        
-        if existing_declaration:
-            return Response({
-                'success': False,
-                'error': f'Declaration for {month}/{year} already exists',
-                'declaration_id': existing_declaration.id,
-                'calculated_levy': existing_declaration.calculated_levy
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        declaration, levy_result = DeclarationService.submit_declaration(
-            trader_id=trader.id,
-            month=month,
-            year=year,
-            declared_sales=declared_sales,
-            days_in_month=days_in_month
-        )
-        
-        # ========== CREATE DAILY PAYMENT RECORDS FOR DAILY MODE ==========
-        if trader.payment_mode == 'daily':
-            from decimal import Decimal
-            daily_levy = Decimal(str(levy_result['final_levy'])) / Decimal(str(days_in_month))
-            
-            print(f"[SubmitDeclaration] Creating {days_in_month} daily records")
-            print(f"[SubmitDeclaration] Daily levy: {daily_levy}")
-            
-            records_created = 0
-            for day_num in range(1, days_in_month + 1):
-                payment_date = datetime(year, month, day_num).date()
-                obj, created = DailyPaymentRecord.objects.update_or_create(
-                    declaration=declaration,
-                    payment_date=payment_date,  # ← Only use payment_date, NOT day
-                    defaults={
-                        'amount': daily_levy,
-                        'status': 'pending'
-                    }
-                )
-                if created:
-                    records_created += 1
-            
-            print(f"[SubmitDeclaration] Created {records_created} new records")
-            
-            # Update declaration with daily levy and initial values
-            declaration.daily_levy = daily_levy
-            declaration.days_paid = 0
-            declaration.total_paid_amount = Decimal('0')
-            declaration.save()
-        # ==================================================================
-        
-        return Response({
-            'success': True,
-            'declaration_id': declaration.id,
-            'calculated_levy': float(levy_result['final_levy']),
-            'daily_levy': float(levy_result['final_levy'] / days_in_month) if days_in_month > 0 else 0,
-            'days_in_month': days_in_month
-        }, status=status.HTTP_201_CREATED)
-
-class DeclarationHistoryView(APIView):
-    permission_classes = [IsAuthenticated]
-    
-    def get(self, request):
-        if request.user.user_type != 'trader':
-            return Response({
-                'success': False,
-                'error': 'Only traders can view their declaration history'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        declarations = DeclarationService.get_declaration_history(request.user.trader_profile.id)
-        
-        return Response({
-            'success': True,
-            'declarations': declarations
-        }, status=status.HTTP_200_OK)
-
-
-class CurrentDeclarationView(APIView):
-    """Get current month declaration status - GET /api/v1/declaration/current/"""
-    permission_classes = [IsAuthenticated]
-    
-    def get(self, request):
-        if request.user.user_type != 'trader':
-            return Response({
-                'success': False,
-                'error': 'Only traders can view their current declaration'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        trader = request.user.trader_profile
-        today = timezone.now().date()
-        current_month = today.month
-        current_year = today.year
-        
-        try:
-            declaration = Declaration.objects.get(
-                trader=trader,
-                month=current_month,
-                year=current_year
-            )
-            
-            # Calculate daily levy
-            days_in_month = declaration.days_in_month
-            daily_levy = declaration.calculated_levy / days_in_month if days_in_month > 0 else 0
-            
-            # Get days paid so far
-            days_paid = DailyPaymentRecord.objects.filter(
-                declaration=declaration,
-                status='paid'
-            ).count()
-            
-            # Determine status based on days paid
-            if days_paid == 0:
-                payment_status = 'pending'
-                status_display = 'Pending'
-            elif days_paid >= days_in_month:
-                payment_status = 'completed'
-                status_display = 'Completed'
-            else:
-                payment_status = 'partial'
-                status_display = 'Partial Payment'
-            
-            completion_percentage = (days_paid / days_in_month * 100) if days_in_month > 0 else 0
-            
-            return Response({
-                'success': True,
-                'has_declared': True,
-                'declared_sales': float(declaration.declared_sales),
-                'calculated_levy': float(declaration.calculated_levy),
-                'daily_levy': float(daily_levy),
-                'payment_status': payment_status,
-                'status_display': status_display,
-                'declared_date': declaration.declared_date,
-                'days_paid': days_paid,
-                'days_in_month': days_in_month,
-                'completion_percentage': round(completion_percentage, 2)
-            }, status=status.HTTP_200_OK)
-            
-        except Declaration.DoesNotExist:
-            # Calculate deadline (25th to end of month)
-            if current_month == 12:
-                last_day = 31
-                next_month_first = datetime(current_year + 1, 1, 1)
-            else:
-                last_day = 30
-                next_month_first = datetime(current_year, current_month + 1, 1)
-            
-            deadline_date = next_month_first - timedelta(days=1)
-            days_remaining = max(0, (deadline_date.date() - today).days)
-            
-            return Response({
-                'success': True,
-                'has_declared': False,
-                'declaration_deadline': f"{current_month}/25-{last_day}",
-                'days_remaining': days_remaining
-            }, status=status.HTTP_200_OK)
-
-
-class DeclarationDetailView(APIView):
-    permission_classes = [IsAuthenticated]
-    
-    def get(self, request, declaration_id):
-        try:
-            declaration = Declaration.objects.get(id=declaration_id)
-            
-            if request.user.user_type == 'trader':
-                if declaration.trader.id != request.user.trader_profile.id:
-                    return Response({
-                        'success': False,
-                        'error': 'Access denied'
-                    }, status=status.HTTP_403_FORBIDDEN)
-        except Declaration.DoesNotExist:
-            return Response({
-                'success': False,
-                'error': 'Declaration not found'
-            }, status=status.HTTP_404_NOT_FOUND)
-        
-        serializer = DeclarationDetailSerializer(declaration)
-        
-        return Response({
-            'success': True,
-            'declaration': serializer.data
-        }, status=status.HTTP_200_OK)
-
-
-# ============================================================================
 # RECEIPT VIEWS
 # ============================================================================
-
-# apps/trading/views.py - CORRECTED ReceiptView (No Admin)
 
 class ReceiptView(APIView):
     """
     Get receipt details - GET /api/v1/receipt/<receipt_number>/
-    Returns receipt data and HTML template
-    
-    Accessible by:
-    - Trader: Can view their own receipts
-    - Authority: Can view receipts for traders in their zone (requires P011 or P006)
     """
     permission_classes = [IsAuthenticated]
     
     def get(self, request, receipt_number):
-        # Try to get receipt
         try:
             receipt = DigitalReceipt.objects.select_related(
                 'trader', 'trader__user', 'payment'
@@ -802,9 +725,6 @@ class ReceiptView(APIView):
                 'error': 'Receipt not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # ========================================
-        # CASE 1: Trader User
-        # ========================================
         if request.user.user_type == 'trader':
             try:
                 trader = request.user.trader_profile
@@ -819,9 +739,6 @@ class ReceiptView(APIView):
                     'error': 'Trader profile not found'
                 }, status=status.HTTP_404_NOT_FOUND)
         
-        # ========================================
-        # CASE 2: Authority User
-        # ========================================
         elif request.user.user_type == 'authority':
             try:
                 staff = request.user.authority_profile
@@ -831,70 +748,46 @@ class ReceiptView(APIView):
                     'error': 'Staff profile not found'
                 }, status=status.HTTP_404_NOT_FOUND)
             
-            # Check permission P011 (Manage Traders) or P006 (View Basic Data)
             if not staff.has_permission('P011') and not staff.has_permission('P006'):
                 return Response({
                     'success': False,
                     'error': 'Permission denied. P011 or P006 required.'
                 }, status=status.HTTP_403_FORBIDDEN)
             
-            # Check zone access (unless user has P018 - View All Data)
             if not staff.has_permission('P018') and receipt.trader.assigned_zone != staff.assigned_zone:
                 return Response({
                     'success': False,
                     'error': 'Access denied. Trader not in your zone.'
                 }, status=status.HTTP_403_FORBIDDEN)
         
-        # ========================================
-        # CASE 3: Other User Types (Not allowed)
-        # ========================================
         else:
             return Response({
                 'success': False,
                 'error': 'Access denied. Only traders and authority staff can view receipts.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Return receipt data
         receipt_data = ReceiptService.get_receipt_data(receipt)
-        
         return Response(receipt_data, status=status.HTTP_200_OK)
 
-
-# apps/trading/views.py - CORRECTED ReceiptPDFView
 
 class ReceiptPDFView(APIView):
     """
     Download receipt PDF - GET /api/v1/receipt/<receipt_number>/pdf/
-    
-    Accessible by:
-    - Trader: Can download their own receipts
-    - Authority: Can download receipts (requires P011 or P006)
     """
     permission_classes = [IsAuthenticated]
-    
-    # ✅ Specify that this view can return PDF
-    renderer_classes = [PDFRenderer]  # Import this from apps.core.renderers
+    renderer_classes = [PDFRenderer]
     
     def get(self, request, receipt_number):
-        print(f"[PDF] User: {request.user.username} (type: {request.user.user_type})")
-        print(f"[PDF] Receipt: {receipt_number}")
-        print(f"[PDF] Accept header: {request.headers.get('Accept', 'None')}")
-        
-        # Try to get receipt
         try:
             receipt = DigitalReceipt.objects.select_related(
                 'trader', 'trader__user', 'payment'
             ).get(receipt_number=receipt_number)
-            print(f"[PDF] Receipt found - Trader: {receipt.trader.user.full_name}")
         except DigitalReceipt.DoesNotExist:
             return Response({
                 'success': False,
                 'error': 'Receipt not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # ========================================
-        # TRADER USER
-        # ========================================
         if request.user.user_type == 'trader':
             try:
                 trader = request.user.trader_profile
@@ -903,63 +796,43 @@ class ReceiptPDFView(APIView):
                         'success': False,
                         'error': 'Access denied. This receipt does not belong to you.'
                     }, status=status.HTTP_403_FORBIDDEN)
-                print(f"[PDF] Trader access granted - own receipt")
             except TraderProfile.DoesNotExist:
                 return Response({
                     'success': False,
                     'error': 'Trader profile not found'
                 }, status=status.HTTP_404_NOT_FOUND)
         
-        # ========================================
-        # AUTHORITY USER
-        # ========================================
         elif request.user.user_type == 'authority':
             try:
                 staff = request.user.authority_profile
-                print(f"[PDF] Staff: {staff.full_name}")
-                print(f"[PDF] Staff zone: {staff.assigned_zone}")
-                print(f"[PDF] Trader zone: {receipt.trader.assigned_zone}")
-                print(f"[PDF] Permissions: {staff.permissions}")
             except AuthorityProfile.DoesNotExist:
                 return Response({
                     'success': False,
                     'error': 'Staff profile not found'
                 }, status=status.HTTP_404_NOT_FOUND)
             
-            # Check permission P011 or P006
             if not staff.has_permission('P011') and not staff.has_permission('P006'):
-                print(f"[PDF] Permission denied - No P011 or P006")
                 return Response({
                     'success': False,
                     'error': 'Permission denied. P011 or P006 required.'
                 }, status=status.HTTP_403_FORBIDDEN)
             
-            # Check zone access
             if not staff.has_permission('P018') and receipt.trader.assigned_zone != staff.assigned_zone:
-                print(f"[PDF] Zone mismatch")
                 return Response({
                     'success': False,
                     'error': 'Access denied. Trader not in your zone.'
                 }, status=status.HTTP_403_FORBIDDEN)
-            
-            print(f"[PDF] Authority access granted")
         
-        # ========================================
-        # OTHER USERS
-        # ========================================
         else:
             return Response({
                 'success': False,
                 'error': 'Access denied'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Generate PDF
         try:
             pdf_content = ReceiptService.generate_pdf(receipt)
-            print(f"[PDF] PDF generated, size: {len(pdf_content) if pdf_content else 0} bytes")
         except Exception as e:
             print(f"[PDF] PDF generation error: {e}")
-            import traceback
             traceback.print_exc()
             return Response({
                 'success': False,
@@ -967,25 +840,26 @@ class ReceiptPDFView(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
         if not pdf_content:
-            print(f"[PDF] PDF content is empty")
             return Response({
                 'success': False,
                 'error': 'Failed to generate PDF content'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
-        # ✅ Return PDF using DRF Response with PDFRenderer
-        # Set Content-Disposition header for download
         response = Response(pdf_content, content_type='application/pdf')
         response['Content-Disposition'] = f'attachment; filename="receipt_{receipt.receipt_number}.pdf"'
         response['Content-Length'] = len(pdf_content)
         
-        print(f"[PDF] PDF download successful")
         return response
+
+
 # ============================================================================
 # MERCHANT VIEWS
 # ============================================================================
 
 class MerchantBalanceView(APIView):
+    """
+    Get merchant balance - GET /api/v1/merchant/balance/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1002,6 +876,9 @@ class MerchantBalanceView(APIView):
 
 
 class MerchantTransactionsView(APIView):
+    """
+    Get merchant transactions - GET /api/v1/merchant/transactions/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1021,7 +898,7 @@ class MerchantTransactionsView(APIView):
 
 
 # ============================================================================
-# PAYMENT CALLBACK VIEW - FAST RESPONSE WITH DAILY PAYMENT TRACKING
+# PAYMENT CALLBACK VIEW
 # ============================================================================
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -1031,11 +908,10 @@ class PaymentCallbackView(APIView):
     
     FAST RESPONSE FLOW:
     1. Update payment status
-    2. Mark daily payment as paid (if daily mode)
-    3. Update declaration status
-    4. Generate receipt
-    5. Return receipt to frontend IMMEDIATELY
-    6. Background thread sends notifications
+    2. Mark payment as completed
+    3. Generate receipt
+    4. Return receipt to frontend IMMEDIATELY
+    5. Background thread sends notifications
     """
     permission_classes = [AllowAny]
     
@@ -1060,7 +936,6 @@ class PaymentCallbackView(APIView):
             payment = Payment.objects.get(Q(reference=merchant_reference) | Q(checkout_id=checkout_id))
             print(f"[CALLBACK] Payment found: {payment.id}")
             print(f"[CALLBACK] Trader: {payment.trader.trader_id_code}")
-            print(f"[CALLBACK] Trader payment mode: {payment.trader.payment_mode}")
         except Payment.DoesNotExist:
             print(f"[CALLBACK] Payment not found for reference: {merchant_reference}")
             return Response({
@@ -1068,14 +943,10 @@ class PaymentCallbackView(APIView):
                 'error': 'Payment not found'
             }, status=404)
         
-        # ============================================================
         # STEP 1: Update payment status
-        # ============================================================
         if status_from_levypesa and status_from_levypesa.upper() == 'SUCCESS':
-            payment.status = 'completed'
-            payment.payment_date = timezone.now()
-            payment.transaction_id = transaction_reference
-            payment.save()
+            # Complete the payment using the model method
+            payment.complete()
             print(f"[CALLBACK] Payment status updated to: COMPLETED")
         else:
             payment.status = 'failed'
@@ -1086,130 +957,7 @@ class PaymentCallbackView(APIView):
                 'error': 'Payment failed'
             }, status=400)
         
-        # ============================================================
-        # STEP 2: Mark daily payment as paid (for daily mode)
-        # ============================================================
-        declaration = None
-        try:
-            # Get current month declaration for this trader
-            today = timezone.now().date()
-            current_day = today.day
-            
-            declaration = Declaration.objects.filter(
-                trader=payment.trader,
-                month=today.month,
-                year=today.year
-            ).first()
-            
-            if declaration:
-                print(f"[CALLBACK] Declaration found: {declaration.id}")
-                print(f"[CALLBACK] Declaration days_in_month: {declaration.days_in_month}")
-                print(f"[CALLBACK] Current days_paid before: {declaration.days_paid}")
-                print(f"[CALLBACK] Current total_paid_amount before: {declaration.total_paid_amount}")
-                print(f"[CALLBACK] Current payment_status before: {declaration.payment_status}")
-                
-                # Ensure days_in_month has a value
-                if not declaration.days_in_month or declaration.days_in_month == 0:
-                    declaration.days_in_month = 30
-                    declaration.save()
-                    print(f"[CALLBACK] Fixed days_in_month to 30")
-                
-                if payment.trader.payment_mode == 'daily':
-                    # Find the daily record for today
-                    daily_record = DailyPaymentRecord.objects.filter(
-                        declaration=declaration,
-                        payment_date=today
-                    ).first()
-                    
-                    if daily_record:
-                        print(f"[CALLBACK] Daily record found - status: {daily_record.status}")
-                        
-                        if daily_record.status != 'paid':
-                            daily_record.status = 'paid'
-                            daily_record.paid_at = timezone.now()
-                            daily_record.payment = payment
-                            daily_record.save()
-                            print(f"[CALLBACK] Day {current_day} marked as PAID")
-                            
-                            # Update declaration days_paid count
-                            new_days_paid = DailyPaymentRecord.objects.filter(
-                                declaration=declaration,
-                                status='paid'
-                            ).count()
-                            declaration.days_paid = new_days_paid
-                            print(f"[CALLBACK] New days_paid count: {new_days_paid}")
-                            
-                            # Update declaration total paid amount
-                            declaration.total_paid_amount += Decimal(str(payment.amount))
-                            print(f"[CALLBACK] New total_paid_amount: {declaration.total_paid_amount}")
-                            
-                            # Update declaration status based on days paid
-                            if declaration.days_paid >= declaration.days_in_month:
-                                declaration.payment_status = 'completed'
-                                print(f"[CALLBACK] Declaration status: COMPLETED (all {declaration.days_paid} days paid)")
-                            elif declaration.days_paid > 0:
-                                declaration.payment_status = 'partial'
-                                print(f"[CALLBACK] Declaration status: PARTIAL ({declaration.days_paid}/{declaration.days_in_month} days paid)")
-                            else:
-                                declaration.payment_status = 'pending'
-                            
-                            # Save the declaration
-                            declaration.save()
-                            print(f"[CALLBACK] Declaration saved successfully!")
-                            print(f"[CALLBACK] FINAL - days_paid: {declaration.days_paid}")
-                            print(f"[CALLBACK] FINAL - payment_status: {declaration.payment_status}")
-                            print(f"[CALLBACK] FINAL - completion_percentage: {declaration.get_completion_percentage()}%")
-                            print(f"[CALLBACK] FINAL - amount_remaining: {declaration.get_amount_remaining()}")
-                        else:
-                            print(f"[CALLBACK] Day {current_day} was already paid")
-                    else:
-                        print(f"[CALLBACK] No daily record found for {today}")
-                        # Create daily record if missing
-                        daily_levy = declaration.calculate_daily_levy()
-                        daily_record = DailyPaymentRecord.objects.create(
-                            declaration=declaration,
-                            payment_date=today,
-                            amount=daily_levy,
-                            status='paid',
-                            payment=payment,
-                            paid_at=timezone.now()
-                        )
-                        print(f"[CALLBACK] Created missing daily record for {today}")
-                        
-                        # Update days_paid
-                        declaration.days_paid = DailyPaymentRecord.objects.filter(
-                            declaration=declaration,
-                            status='paid'
-                        ).count()
-                        declaration.total_paid_amount += Decimal(str(payment.amount))
-                        
-                        if declaration.days_paid >= declaration.days_in_month:
-                            declaration.payment_status = 'completed'
-                        elif declaration.days_paid > 0:
-                            declaration.payment_status = 'partial'
-                        declaration.save()
-                else:
-                    # Monthly mode - just update total paid
-                    declaration.total_paid_amount += Decimal(str(payment.amount))
-                    if declaration.total_paid_amount >= declaration.calculated_levy:
-                        declaration.payment_status = 'completed'
-                        print(f"[CALLBACK] Declaration status: COMPLETED (monthly)")
-                    else:
-                        declaration.payment_status = 'partial'
-                        print(f"[CALLBACK] Declaration status: PARTIAL (monthly)")
-                    declaration.save()
-                    
-            else:
-                print(f"[CALLBACK] No declaration found for {today.month}/{today.year}")
-                print(f"[CALLBACK] Trader: {payment.trader.trader_id_code}")
-                    
-        except Exception as e:
-            print(f"[CALLBACK] Error updating declaration: {e}")
-            traceback.print_exc()
-        
-        # ============================================================
-        # STEP 3: Generate receipt
-        # ============================================================
+        # STEP 2: Generate receipt
         receipt_data = None
         receipt_id = None
         
@@ -1228,14 +976,10 @@ class PaymentCallbackView(APIView):
                 'warning': 'Receipt generation pending, will be available shortly'
             }
         
-        # ============================================================
-        # STEP 4: Return response immediately
-        # ============================================================
+        # STEP 3: Return response immediately
         response = Response(receipt_data, status=200)
         
-        # ============================================================
-        # STEP 5: Send notifications in background
-        # ============================================================
+        # STEP 4: Send notifications in background
         if receipt_id:
             threading.Thread(
                 target=ReceiptService.send_notifications_by_receipt,
@@ -1252,281 +996,303 @@ class PaymentCallbackView(APIView):
         print(f"[CALLBACK] ========== END ==========")
         return response
 
+
 # ============================================================================
-# AUTHORITY DECLARATION VIEWS
+# TRADER NOTIFICATION VIEWS
 # ============================================================================
 
-class AuthorityDeclarationListView(APIView):
+class TraderNotificationListView(APIView):
+    """
+    Get trader's notifications - GET /api/v1/trader/notifications/
+    """
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
-        if request.user.user_type != 'authority':
+        if request.user.user_type != 'trader':
             return Response({
                 'success': False,
-                'error': 'Access denied. Authority staff only.'
+                'error': 'Only traders can view their notifications'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        staff = request.user.authority_profile
-        if not staff.has_any_permission(['P004', 'P018']):
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Permission denied. P004 or P018 required.'
-            }, status=status.HTTP_403_FORBIDDEN)
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
         
-        declarations = Declaration.objects.all().select_related('trader', 'trader__user')
+        notifications = NotificationLog.objects.filter(
+            recipient_type='trader',
+            recipient_id=trader.id
+        ).order_by('-created_at')
         
-        if not staff.has_permission('P018') and staff.assigned_zone:
-            declarations = declarations.filter(trader__assigned_zone=staff.assigned_zone)
+        channel = request.query_params.get('channel')
+        if channel:
+            notifications = notifications.filter(channel=channel)
         
-        # Apply filters
-        month = request.query_params.get('month')
-        if month:
-            declarations = declarations.filter(month=month)
-        
-        year = request.query_params.get('year')
-        if year:
-            declarations = declarations.filter(year=year)
+        notification_type = request.query_params.get('type')
+        if notification_type:
+            notifications = notifications.filter(notification_type=notification_type)
         
         status_filter = request.query_params.get('status')
         if status_filter:
-            declarations = declarations.filter(payment_status=status_filter)
+            notifications = notifications.filter(status=status_filter)
         
-        category = request.query_params.get('category')
-        if category:
-            declarations = declarations.filter(trader__category=category)
+        unread_count = NotificationLog.objects.filter(
+            recipient_type='trader',
+            recipient_id=trader.id,
+            channel='in_app',
+            is_read=False
+        ).count()
         
-        search = request.query_params.get('search')
-        if search:
-            declarations = declarations.filter(
-                Q(trader__trader_id_code__icontains=search) |
-                Q(trader__user__full_name__icontains=search)
-            )
+        page = int(request.query_params.get('page', 1))
+        page_size = int(request.query_params.get('page_size', 20))
+        start = (page - 1) * page_size
+        end = start + page_size
         
-        # Prepare data
-        declaration_data = []
-        for decl in declarations.order_by('-year', '-month'):
-            days_in_month = decl.days_in_month
-            daily_levy = decl.calculated_levy / days_in_month if days_in_month > 0 else 0
-            
-            # Get days paid count
-            days_paid = DailyPaymentRecord.objects.filter(
-                declaration=decl,
-                status='paid'
-            ).count()
-            
-            # Determine status based on days paid for daily mode
-            if decl.trader.payment_mode == 'daily':
-                if days_paid == 0:
-                    payment_status = 'pending'
-                    status_display = 'Pending'
-                    status_color = 'warning'
-                elif days_paid >= days_in_month:
-                    payment_status = 'completed'
-                    status_display = 'Paid'
-                    status_color = 'success'
-                else:
-                    payment_status = 'partial'
-                    status_display = f'Partial ({days_paid}/{days_in_month})'
-                    status_color = 'info'
-                completion_percentage = (days_paid / days_in_month * 100) if days_in_month > 0 else 0
-            else:
-                # Monthly mode
-                payment_status = decl.payment_status
-                if payment_status == 'completed':
-                    status_display = 'Paid'
-                    status_color = 'success'
-                elif payment_status == 'pending':
-                    status_display = 'Pending'
-                    status_color = 'warning'
-                else:
-                    status_display = decl.payment_status.capitalize()
-                    status_color = 'default'
-                completion_percentage = 100 if payment_status == 'completed' else 0
-            
-            # Format levy display
-            if decl.trader.payment_mode == 'daily':
-                display_levy = f"{daily_levy:,.0f} TZS every day"
-            else:
-                display_levy = f"{decl.calculated_levy:,.0f} TZS"
-            
-            declaration_data.append({
-                'id': decl.id,
-                'trader_id': decl.trader.trader_id_code,
-                'trader_name': decl.trader.user.full_name,
-                'trader_category': decl.trader.category,
-                'trader_payment_mode': decl.trader.payment_mode,
-                'month': decl.month,
-                'year': decl.year,
-                'month_name': decl.get_month_display(),
-                'declared_sales': float(decl.declared_sales),
-                'calculated_levy': float(decl.calculated_levy),
-                'display_levy': display_levy,
-                'payment_status': payment_status,
-                'status_display': status_display,
-                'status_color': status_color,
-                'completion_percentage': round(completion_percentage, 2),
-                'days_paid': days_paid,
-                'days_in_month': days_in_month,
-                'declared_date': decl.declared_date,
-                'is_overridden': decl.is_overridden
+        total = notifications.count()
+        paginated = notifications[start:end]
+        
+        notification_data = []
+        for notif in paginated:
+            notification_data.append({
+                'id': notif.id,
+                'title': notif.subject or 'Notification',
+                'message': notif.message,
+                'channel': notif.channel,
+                'channel_display': notif.get_channel_display(),
+                'type': notif.notification_type,
+                'type_display': notif.get_notification_type_display(),
+                'status': notif.status,
+                'status_display': notif.get_status_display(),
+                'is_read': notif.is_read if notif.channel == 'in_app' else True,
+                'created_at': notif.created_at.isoformat(),
+                'sent_at': notif.sent_at.isoformat() if notif.sent_at else None,
+                'read_at': notif.read_at.isoformat() if notif.read_at else None,
+                'action_url': notif.action_url,
             })
-        
-        # Calculate statistics
-        total_count = len(declaration_data)
-        pending_count = len([d for d in declaration_data if d['payment_status'] == 'pending'])
-        partial_count = len([d for d in declaration_data if d['payment_status'] == 'partial'])
-        completed_count = len([d for d in declaration_data if d['payment_status'] == 'completed'])
-        compliance_rate = (completed_count / total_count * 100) if total_count > 0 else 0
         
         return Response({
             'success': True,
-            'count': total_count,
-            'declarations': declaration_data,
-            'statistics': {
-                'total_declarations': total_count,
-                'pending_count': pending_count,
-                'partial_count': partial_count,
-                'completed_count': completed_count,
-                'compliance_rate': round(compliance_rate, 2)
+            'notifications': notification_data,
+            'unread_count': unread_count,
+            'pagination': {
+                'total': total,
+                'page': page,
+                'page_size': page_size,
+                'total_pages': (total + page_size - 1) // page_size if total > 0 else 0
             }
         }, status=status.HTTP_200_OK)
-    
 
-class AuthorityDeclarationDetailView(APIView):
+
+class TraderNotificationDetailView(APIView):
+    """
+    Get single notification details - GET /api/v1/trader/notifications/{id}/
+    """
     permission_classes = [IsAuthenticated]
     
-    def get(self, request, declaration_id):
-        if request.user.user_type != 'authority':
+    def get(self, request, notification_id):
+        if request.user.user_type != 'trader':
             return Response({
                 'success': False,
-                'error': 'Access denied. Authority staff only.'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        staff = request.user.authority_profile
-        if not staff.has_any_permission(['P004', 'P018']):
-            return Response({
-                'success': False,
-                'error': 'Permission denied. P004 or P018 required.'
+                'error': 'Only traders can view notifications'
             }, status=status.HTTP_403_FORBIDDEN)
         
         try:
-            declaration = Declaration.objects.get(id=declaration_id)
-        except Declaration.DoesNotExist:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Declaration not found'
+                'error': 'Trader profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        if not staff.has_permission('P018') and declaration.trader.assigned_zone != staff.assigned_zone:
+        try:
+            notif = NotificationLog.objects.get(
+                id=notification_id,
+                recipient_type='trader',
+                recipient_id=trader.id
+            )
+        except NotificationLog.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Access denied for this zone'
-            }, status=status.HTTP_403_FORBIDDEN)
+                'error': 'Notification not found'
+            }, status=status.HTTP_404_NOT_FOUND)
         
-        serializer = DeclarationDetailSerializer(declaration)
+        if notif.channel == 'in_app' and not notif.is_read:
+            notif.is_read = True
+            notif.read_at = timezone.now()
+            notif.save()
         
         return Response({
             'success': True,
-            'declaration': serializer.data
+            'notification': {
+                'id': notif.id,
+                'title': notif.subject or 'Notification',
+                'message': notif.message,
+                'channel': notif.channel,
+                'channel_display': notif.get_channel_display(),
+                'type': notif.notification_type,
+                'type_display': notif.get_notification_type_display(),
+                'status': notif.status,
+                'status_display': notif.get_status_display(),
+                'is_read': notif.is_read if notif.channel == 'in_app' else True,
+                'created_at': notif.created_at.isoformat(),
+                'sent_at': notif.sent_at.isoformat() if notif.sent_at else None,
+                'read_at': notif.read_at.isoformat() if notif.read_at else None,
+                'action_url': notif.action_url,
+                'error_message': notif.error_message if notif.status == 'failed' else None,
+            }
         }, status=status.HTTP_200_OK)
 
 
-class OverrideDeclarationView(APIView):
+class TraderNotificationMarkReadView(APIView):
+    """
+    Mark a single notification as read - PUT /api/v1/trader/notifications/{id}/read/
+    """
     permission_classes = [IsAuthenticated]
     
-    def post(self, request, declaration_id):
-        if request.user.user_type != 'authority':
+    def put(self, request, notification_id):
+        if request.user.user_type != 'trader':
             return Response({
                 'success': False,
-                'error': 'Access denied. Authority staff only.'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        staff = request.user.authority_profile
-        if not staff.has_permission('P009'):
-            return Response({
-                'success': False,
-                'error': 'Permission denied. P009 required for overrides.'
+                'error': 'Only traders can mark notifications'
             }, status=status.HTTP_403_FORBIDDEN)
         
         try:
-            declaration = Declaration.objects.get(id=declaration_id)
-        except Declaration.DoesNotExist:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Declaration not found'
+                'error': 'Trader profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        override_type = request.data.get('override_type')
-        override_reason = request.data.get('override_reason')
-        
-        if not override_reason:
+        try:
+            notif = NotificationLog.objects.get(
+                id=notification_id,
+                recipient_type='trader',
+                recipient_id=trader.id,
+                channel='in_app'
+            )
+        except NotificationLog.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Override reason is required'
-            }, status=status.HTTP_400_BAD_REQUEST)
+                'error': 'Notification not found'
+            }, status=status.HTTP_404_NOT_FOUND)
         
-        if override_type == 'waive':
-            declaration.payment_status = 'paid'
-            declaration.is_overridden = True
-            declaration.override_reason = override_reason
-            declaration.override_by = staff
-            declaration.save()
-            message = f"Levy waived by {staff.full_name}. Reason: {override_reason}"
-        else:
-            declaration.payment_status = 'exempted'
-            declaration.is_overridden = True
-            declaration.override_reason = override_reason
-            declaration.override_by = staff
-            declaration.save()
-            message = f"Levy exempted by {staff.full_name}. Reason: {override_reason}"
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = timezone.now()
+            notif.save()
         
         return Response({
             'success': True,
-            'message': message,
-            'declaration': DeclarationDetailSerializer(declaration).data
+            'message': 'Notification marked as read'
         }, status=status.HTTP_200_OK)
 
 
-class DeclarationHistoryLogView(APIView):
+class TraderNotificationMarkAllReadView(APIView):
+    """
+    Mark all notifications as read - PUT /api/v1/trader/notifications/mark-all-read/
+    """
     permission_classes = [IsAuthenticated]
     
-    def get(self, request, declaration_id):
-        if request.user.user_type != 'authority':
+    def put(self, request):
+        if request.user.user_type != 'trader':
             return Response({
                 'success': False,
-                'error': 'Access denied. Authority staff only.'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        staff = request.user.authority_profile
-        if not staff.has_any_permission(['P010', 'P018']):
-            return Response({
-                'success': False,
-                'error': 'Permission denied. P010 or P018 required.'
+                'error': 'Only traders can mark notifications'
             }, status=status.HTTP_403_FORBIDDEN)
         
         try:
-            declaration = Declaration.objects.get(id=declaration_id)
-        except Declaration.DoesNotExist:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
             return Response({
                 'success': False,
-                'error': 'Declaration not found'
+                'error': 'Trader profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        history = DeclarationHistory.objects.filter(declaration=declaration).order_by('-changed_at')
-        
-        history_data = []
-        for h in history:
-            history_data.append({
-                'id': h.id,
-                'field_name': h.field_name,
-                'old_value': h.old_value,
-                'new_value': h.new_value,
-                'change_reason': h.change_reason,
-                'changed_by': h.changed_by.full_name if h.changed_by else 'System',
-                'changed_at': h.changed_at
-            })
+        updated = NotificationLog.objects.filter(
+            recipient_type='trader',
+            recipient_id=trader.id,
+            channel='in_app',
+            is_read=False
+        ).update(
+            is_read=True,
+            read_at=timezone.now()
+        )
         
         return Response({
             'success': True,
-            'history': history_data
+            'message': f'Marked {updated} notification(s) as read',
+            'updated_count': updated
+        }, status=status.HTTP_200_OK)
+
+
+class TraderNotificationUnreadCountView(APIView):
+    """
+    Get unread notification count - GET /api/v1/trader/notifications/unread/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can view their notifications'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        unread_count = NotificationLog.objects.filter(
+            recipient_type='trader',
+            recipient_id=trader.id,
+            channel='in_app',
+            is_read=False
+        ).count()
+        
+        return Response({
+            'success': True,
+            'unread_count': unread_count
+        }, status=status.HTTP_200_OK)
+
+
+class TraderNotificationDeleteReadView(APIView):
+    """
+    Delete all read notifications - DELETE /api/v1/trader/notifications/delete-read/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def delete(self, request):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can delete notifications'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        deleted = NotificationLog.objects.filter(
+            recipient_type='trader',
+            recipient_id=trader.id,
+            channel='in_app',
+            is_read=True
+        ).delete()
+        
+        return Response({
+            'success': True,
+            'message': f'Deleted {deleted[0]} notification(s)',
+            'deleted_count': deleted[0]
         }, status=status.HTTP_200_OK)

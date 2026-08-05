@@ -1,3 +1,5 @@
+# apps/engagement/admin.py - UPDATED VERSION
+
 from django.contrib import admin
 from django.utils.html import format_html
 from django.utils import timezone
@@ -7,9 +9,13 @@ import logging
 
 from .models import (
     Appeal, NewsCategory, News, NewsReadStatus,
-    LocationQR, QRScanLog, AutoResolveRule,
-    AppealResponse, NotificationTemplate
+    AutoResolveRule, AppealResponse, NotificationTemplate
 )
+
+# ============================================
+# ❌ REMOVED: LocationQR, QRScanLog imports
+# ============================================
+# from .models import LocationQR, QRScanLog  # REMOVED
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +27,6 @@ logger = logging.getLogger(__name__)
 def safe_register(model, admin_class=None):
     """Safely register a model with admin if the table exists"""
     try:
-        # Check if table exists by trying a simple query
         if model.objects.exists():
             pass
         if admin_class:
@@ -58,6 +63,10 @@ class AppealAdmin(admin.ModelAdmin):
         }),
         ('Resolution', {
             'fields': ('resolution', 'admin_notes', 'resolved_by', 'resolved_date')
+        }),
+        ('Override', {
+            'fields': ('override_applied', 'override_type', 'override_details'),
+            'classes': ('collapse',)
         }),
         ('Notifications', {
             'fields': ('sms_sent', 'email_sent'),
@@ -208,90 +217,13 @@ class NewsReadStatusAdmin(admin.ModelAdmin):
 
 
 # ============================================================================
-# LOCATION QR ADMIN
+# ❌ REMOVED: LOCATION QR ADMIN
 # ============================================================================
+# @admin.register(LocationQR)  # REMOVED
+# class LocationQRAdmin:  # REMOVED
 
-@admin.register(LocationQR)
-class LocationQRAdmin(admin.ModelAdmin):
-    list_display = ('location_code', 'location_name', 'levy_category', 'zone', 'is_active', 'scan_count', 'registration_count', 'qr_preview')
-    list_filter = ('levy_category', 'is_active', 'zone', 'generated_date')
-    search_fields = ('location_code', 'location_name', 'address', 'zone')
-    readonly_fields = ('generated_date', 'scan_count', 'registration_count')
-    
-    fieldsets = (
-        ('Location Information', {
-            'fields': ('location_code', 'location_name', 'address', 'zone')
-        }),
-        ('Coordinates', {
-            'fields': ('latitude', 'longitude'),
-            'classes': ('collapse',)
-        }),
-        ('QR Settings', {
-            'fields': ('levy_category', 'qr_code_image', 'is_active')
-        }),
-        ('Statistics', {
-            'fields': ('scan_count', 'registration_count', 'generated_by', 'generated_date'),
-            'classes': ('collapse',)
-        })
-    )
-    
-    def qr_preview(self, obj):
-        if obj.qr_code_image:
-            return format_html('<img src="{}" width="50" height="50" />', obj.qr_code_image.url)
-        return '-'
-    qr_preview.short_description = 'QR Code'
-    
-    actions = ['activate_selected', 'deactivate_selected']
-    
-    def activate_selected(self, request, queryset):
-        count = queryset.update(is_active=True)
-        self.message_user(request, f"{count} QR code(s) activated")
-    activate_selected.short_description = 'Activate selected QR codes'
-    
-    def deactivate_selected(self, request, queryset):
-        count = queryset.update(is_active=False)
-        self.message_user(request, f"{count} QR code(s) deactivated")
-    deactivate_selected.short_description = 'Deactivate selected QR codes'
-    
-    def get_queryset(self, request):
-        try:
-            return super().get_queryset(request).select_related('generated_by')
-        except (ProgrammingError, OperationalError):
-            return super().get_queryset(request)
-
-
-@admin.register(QRScanLog)
-class QRScanLogAdmin(admin.ModelAdmin):
-    list_display = ('qr_code', 'phone_number', 'trader', 'action', 'created_at')
-    list_filter = ('action', 'created_at')
-    search_fields = ('phone_number', 'qr_code__location_code', 'device_info')
-    readonly_fields = ('created_at',)
-    
-    fieldsets = (
-        ('Scan Information', {
-            'fields': ('qr_code', 'phone_number', 'trader', 'action')
-        }),
-        ('Location Data', {
-            'fields': ('device_info', 'location_lat', 'location_lng', 'ip_address'),
-            'classes': ('collapse',)
-        }),
-        ('Timestamps', {
-            'fields': ('created_at',),
-            'classes': ('collapse',)
-        })
-    )
-    
-    def has_add_permission(self, request):
-        return False
-    
-    def has_change_permission(self, request, obj=None):
-        return False
-    
-    def get_queryset(self, request):
-        try:
-            return super().get_queryset(request).select_related('qr_code', 'trader')
-        except (ProgrammingError, OperationalError):
-            return super().get_queryset(request)
+# @admin.register(QRScanLog)  # REMOVED
+# class QRScanLogAdmin:  # REMOVED
 
 
 # ============================================================================

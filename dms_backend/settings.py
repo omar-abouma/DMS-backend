@@ -25,12 +25,14 @@ DEBUG = os.getenv('DEBUG', 'True') == 'True'
 ALLOWED_HOSTS = [
     'localhost',
     '127.0.0.1',
-    '192.168.0.112',  # PC IP address for mobile connection
-    '10.0.2.2',       # Android emulator
-    '10.242.13.212', # Another PC IP for testing
-    '192.168.0.143', # Another PC IP for testing
-    '10.237.27.212', # Another PC IP for testing
-    '192.168.1.216', # Another PC IP for testing
+    '192.168.0.112',
+    '10.0.2.2',
+    '10.242.13.212',
+    '192.168.0.143',
+    '10.237.27.212',
+    '192.168.1.216',
+    '192.168.100.15',
+    '10.176.146.212',
 ]
 
 
@@ -165,12 +167,10 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
 # =========================
-# CORS CONFIGURATION (for React Native & React Web) - UPDATED
+# CORS CONFIGURATION
 # =========================
-# Allow all origins for development (simpler)
 CORS_ALLOW_ALL_ORIGINS = True
 
-# Also specify allowed origins explicitly
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://localhost:8081",
@@ -188,6 +188,8 @@ CORS_ALLOWED_ORIGINS = [
     "http://192.168.0.143:8001",
     "http://10.237.27.212:8001",
     "http://192.168.1.216:8001",
+    "http://192.168.100.15:8001",
+    "http://10.176.146.212:8001",
 ]
 
 CORS_ALLOW_CREDENTIALS = True
@@ -217,8 +219,6 @@ CORS_ALLOW_HEADERS = [
 # =========================
 # REST FRAMEWORK CONFIGURATION
 # =========================
-# settings.py - Update REST_FRAMEWORK section
-
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
@@ -231,7 +231,7 @@ REST_FRAMEWORK = {
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
         'rest_framework.renderers.BrowsableAPIRenderer',
-        'apps.core.renderers.PDFRenderer',  # ✅ ADD THIS LINE
+        'apps.core.renderers.PDFRenderer',
     ),
     'DEFAULT_PARSER_CLASSES': (
         'rest_framework.parsers.JSONParser',
@@ -261,13 +261,14 @@ SIMPLE_JWT = {
 # LEVYPESA CONFIGURATION
 # =========================
 LEVYPESA_CONFIG = {
-    'BASE_URL': 'http://127.0.0.1:8000',  # Sahihi!  # Levypesa is on port 8000
+    'BASE_URL': 'http://127.0.0.1:8000',
     'CLIENT_ID': 'LP_CID_3EE05800',
     'API_KEY': 'lp_sk_xuIkLeC5_koRD6nRpMDm2NWOsFfTEejRTpuyB_awDZo',
     'SECRET_KEY': 'T-lCWMdqIf0_qmhd-ahd-taYd9r_tG6sYd3K9v60z6PMRdwOOedpk31QphTp12vzlueFBaxbyzds_1rOc2m5fw',
-    'CALLBACK_URL': 'http://192.168.1.216:8001/api/v1/payment/callback/',  # DMS callback on port 8001
-    'TEST_MODE': False,  # Set to False to use real connection
+    'CALLBACK_URL': 'http://192.168.1.216:8001/api/v1/payment/callback/',
+    'TEST_MODE': False,
 }
+
 
 # =========================
 # SMS CONFIGURATION (Africa's Talking)
@@ -353,29 +354,26 @@ DEFAULT_PAYMENT_MODE = 'daily'
 
 
 # =========================
-# LEVY CATEGORIES (Golden Rule)
+# LEVY CATEGORIES - UPDATED (Fixed Levy)
 # =========================
 LEVY_CATEGORIES = {
     'A': {
-        'daily_minimum': 500,
-        'percentage': 1,
-        'min_daily_sales': 3000,
-        'max_daily_sales': 5000,
-        'description': 'Fruits, vegetables, small items'
+        'daily_minimum': 500,      # 500 TZS per day (Fixed)
+        'monthly_minimum': 15000,  # 15,000 TZS per month
+        'percentage': 0,           # No percentage
+        'description': 'Category A - 500 TZS/day'
     },
     'B': {
-        'daily_minimum': 1000,
-        'percentage': 2,
-        'min_daily_sales': 8000,
-        'max_daily_sales': 10000,
-        'description': 'Clothes, phone accessories, cooked food'
+        'daily_minimum': 1000,     # 1,000 TZS per day (Fixed)
+        'monthly_minimum': 30000,  # 30,000 TZS per month
+        'percentage': 0,           # No percentage
+        'description': 'Category B - 1000 TZS/day'
     },
     'C': {
-        'daily_minimum': 1500,
-        'percentage': 3,
-        'min_daily_sales': 15000,
-        'max_daily_sales': 30000,
-        'description': 'Electronics, furniture, wholesale'
+        'daily_minimum': 2000,     # 2,000 TZS per day (Fixed)
+        'monthly_minimum': 60000,  # 60,000 TZS per month
+        'percentage': 0,           # No percentage
+        'description': 'Category C - 2000 TZS/day'
     }
 }
 
@@ -400,5 +398,4 @@ USSD_PROVIDER = 'africastalking'
 # =========================
 APP_VERSION = '1.0.0'
 APP_NAME = 'Digital Micro-Levy System'
-
-
+BASE_URL = 'http://192.168.1.216:8001'  # Your server URL

@@ -1,3 +1,6 @@
+# apps/management/services.py - COMPLETE FIXED VERSION
+# PURE FIXED LEVY SYSTEM - NO DECLARATION
+
 from django.db.models import Count, Sum, Q, Avg, Min, Max
 from django.utils import timezone
 from datetime import datetime, timedelta
@@ -13,12 +16,15 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.pdfgen import canvas
 
-from apps.core.models import TraderProfile, User, AuthorityProfile, StaffActivityLog
-from apps.trading.models import Payment, Declaration
+from apps.core.models import TraderProfile, User, AuthorityProfile
+
+# ✅ FIXED: Declaration imeondolewa - Payment pekee
+from apps.trading.models import Payment
+
 from .models import (
     AuditLog, EnforcementList, SavedReport, TraderOverride, SystemMetric,
     Gateway, GatewayLog, SystemAlert, NotificationLog, StaffPerformance,
-    SystemSetting, SystemSettingHistory  # ✅ ADDED SystemSetting models
+    SystemSetting, SystemSettingHistory
 )
 from .permissions import PERMISSIONS
 
@@ -41,7 +47,6 @@ class AuditLogService:
         if hasattr(user, 'user_type'):
             user_type = user.user_type
         
-        # Provide default values for required fields
         if not ip_address:
             ip_address = '0.0.0.0'
         if not user_agent:
@@ -60,7 +65,8 @@ class AuditLogService:
             ip_address=ip_address,
             user_agent=user_agent,
             affected_entity=affected_entity,
-            affected_id=affected_id
+            affected_id=affected_id,
+            success=True
         )
         return log
     
@@ -95,8 +101,12 @@ class AuditLogService:
 
 
 # ============================================================================
-# ENFORCEMENT LIST SERVICE
+# ENFORCEMENT LIST SERVICE - COMPLETE UPDATED VERSION
 # ============================================================================
+
+from django.utils import timezone
+from datetime import timedelta
+from collections import defaultdict
 
 class EnforcementListService:
     """Service for managing enforcement lists"""
@@ -117,7 +127,6 @@ class EnforcementListService:
         )
         enforcement_list.traders.set(traders)
         
-        # Log action
         AuditLogService.log_action(
             user=authority.user,
             action_type='create',
@@ -130,43 +139,71 @@ class EnforcementListService:
         return enforcement_list
     
     @staticmethod
-    def auto_generate_enforcement_list():
-        """Automatically generate enforcement list for overdue traders"""
-        overdue_cutoff = timezone.now().date() - timedelta(days=7)
-        overdue_traders = []
+    def auto_generate_enforcement_list(authority_id=None):
+        """
+        Automatically generate enforcement list for non-compliant traders.
         
-        declarations = Declaration.objects.filter(
-            payment_status__in=['pending', 'overdue'],
-            declared_date__lte=overdue_cutoff
-        ).select_related('trader').distinct('trader_id')
+        If authority_id is provided, only generate for that authority's zone.
+        """
+        today = timezone.now().date()
+        overdue_cutoff = today - timedelta(days=3)
         
-        for declaration in declarations:
-            days_overdue = (timezone.now().date() - declaration.declared_date).days
-            overdue_traders.append({
-                'trader': declaration.trader,
-                'days_overdue': days_overdue,
-                'amount_due': declaration.calculated_levy
-            })
+        all_traders = TraderProfile.objects.filter(status='active')
         
-        zone_groups = {}
-        for item in overdue_traders:
-            zone = item['trader'].assigned_zone or 'Unknown'
-            if zone not in zone_groups:
-                zone_groups[zone] = []
-            zone_groups[zone].append(item)
+        if authority_id:
+            authority = AuthorityProfile.objects.get(id=authority_id)
+            if authority.assigned_zone:
+                all_traders = all_traders.filter(assigned_zone=authority.assigned_zone)
+        
+        paid_traders = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('trader_id', flat=True).distinct()
+        
+        non_compliant_traders = all_traders.exclude(id__in=paid_traders)
+        
+        zone_groups = defaultdict(list)
+        for trader in non_compliant_traders:
+            zone = trader.assigned_zone or 'Unknown'
+            zone_groups[zone].append(trader)
         
         created_lists = []
-        for zone, items in zone_groups.items():
-            priority = 'critical' if any(i['days_overdue'] > 30 for i in items) else 'high' if any(i['days_overdue'] > 15 for i in items) else 'medium'
+        for zone, traders in zone_groups.items():
+            if not traders:
+                continue
+            
+            days_overdue = []
+            for trader in traders:
+                last_payment = Payment.objects.filter(
+                    trader=trader,
+                    status='completed'
+                ).order_by('-payment_for_date').first()
+                
+                if last_payment:
+                    days = (today - last_payment.payment_for_date).days
+                else:
+                    days = 999
+                days_overdue.append(days)
+            
+            max_days = max(days_overdue) if days_overdue else 0
+            
+            if max_days > 30:
+                priority = 'critical'
+            elif max_days > 15:
+                priority = 'high'
+            elif max_days > 7:
+                priority = 'medium'
+            else:
+                priority = 'low'
             
             enforcement_list = EnforcementList.objects.create(
-                authority=None,
+                authority=authority if authority_id else None,
                 priority=priority,
                 notes=f'Auto-generated for zone {zone}',
                 auto_generated=True,
-                generation_reason=f'{len(items)} overdue traders'
+                generation_reason=f'{len(traders)} non-compliant traders (max {max_days} days overdue)'
             )
-            enforcement_list.traders.set([i['trader'] for i in items])
+            enforcement_list.traders.set(traders)
             created_lists.append(enforcement_list)
         
         return created_lists
@@ -203,7 +240,264 @@ class EnforcementListService:
         )
         
         return enforcement_list
-
+    
+    @staticmethod
+    def get_enforcement_list_with_details(list_id):
+        """Get enforcement list with full trader details and calculations"""
+        enforcement_list = EnforcementList.objects.prefetch_related('traders__user').get(id=list_id)
+        
+        traders = enforcement_list.traders.select_related('user').all()
+        trader_details = []
+        total_overdue = 0
+        total_due = 0
+        
+        for trader in traders:
+            if trader.last_payment_date:
+                overdue_days = (timezone.now().date() - trader.last_payment_date).days
+            else:
+                overdue_days = 30
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if overdue_days > 3:
+                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            
+            total_due_trader = (overdue_days * daily_levy) + penalty
+            total_overdue += overdue_days
+            total_due += total_due_trader
+            
+            if overdue_days > 30:
+                priority = 'critical'
+            elif overdue_days > 15:
+                priority = 'high'
+            elif overdue_days > 7:
+                priority = 'medium'
+            else:
+                priority = 'low'
+            
+            # Get payment history (last 30 days)
+            thirty_days_ago = timezone.now().date() - timedelta(days=30)
+            payments = Payment.objects.filter(
+                trader=trader,
+                status='completed',
+                payment_for_date__gte=thirty_days_ago
+            ).order_by('payment_for_date')
+            
+            payment_dates = [p.payment_for_date for p in payments]
+            
+            # Get reminder history
+            reminders = NotificationLog.objects.filter(
+                recipient_type='trader',
+                recipient_id=trader.id,
+                channel__in=['sms', 'email'],
+                subject__icontains='reminder'
+            ).order_by('-created_at')[:10]
+            
+            reminder_history = []
+            for reminder in reminders:
+                reminder_history.append({
+                    'date': reminder.created_at,
+                    'channel': reminder.channel,
+                    'status': reminder.status,
+                    'subject': reminder.subject
+                })
+            
+            trader_details.append({
+                'id': trader.id,
+                'trader_id': trader.trader_id_code,
+                'full_name': trader.user.full_name if trader.user else 'Unknown',
+                'phone_number': trader.user.phone_number if trader.user else '',
+                'email': trader.user.email if trader.user else '',
+                'category': trader.category,
+                'location': trader.location,
+                'assigned_zone': trader.assigned_zone,
+                'status': trader.status,
+                'business_type': trader.get_business_type_display(),
+                'physical_setup': trader.get_physical_setup_display(),
+                'fixed_daily_levy': daily_levy,
+                'fixed_monthly_levy': float(trader.fixed_monthly_levy),
+                'registration_date': trader.registration_date,
+                'overdue_days': overdue_days,
+                'penalty': round(penalty, 2),
+                'total_due': round(total_due_trader, 2),
+                'priority': priority,
+                'priority_display': dict(EnforcementList.PRIORITY).get(priority, 'Low'),
+                'last_payment_date': trader.last_payment_date,
+                'total_days_paid': trader.total_days_paid,
+                'total_days_excused': trader.total_days_excused,
+                'current_month_days_paid': trader.current_month_days_paid,
+                'current_month_days_excused': trader.current_month_days_excused,
+                'payment_history_dates': [d.strftime('%Y-%m-%d') for d in payment_dates],
+                'payment_count': len(payments),
+                'reminder_history': reminder_history,
+                'reminder_count': len(reminder_history)
+            })
+        
+        return {
+            'enforcement_list': enforcement_list,
+            'traders': trader_details,
+            'summary': {
+                'total_traders': len(trader_details),
+                'total_overdue_days': total_overdue,
+                'total_due_amount': round(total_due, 2),
+                'avg_overdue_days': round(total_overdue / len(trader_details), 1) if trader_details else 0,
+                'priority_distribution': {
+                    'critical': len([t for t in trader_details if t['priority'] == 'critical']),
+                    'high': len([t for t in trader_details if t['priority'] == 'high']),
+                    'medium': len([t for t in trader_details if t['priority'] == 'medium']),
+                    'low': len([t for t in trader_details if t['priority'] == 'low']),
+                },
+                'category_distribution': {
+                    'A': len([t for t in trader_details if t['category'] == 'A']),
+                    'B': len([t for t in trader_details if t['category'] == 'B']),
+                    'C': len([t for t in trader_details if t['category'] == 'C']),
+                }
+            }
+        }
+    
+    @staticmethod
+    def get_enforcement_statistics(authority_id=None):
+        """Get enforcement list statistics for dashboard"""
+        today = timezone.now().date()
+        this_month_start = today.replace(day=1)
+        
+        lists = EnforcementList.objects.all()
+        
+        if authority_id:
+            authority = AuthorityProfile.objects.get(id=authority_id)
+            if not authority.has_permission('P018') and authority.assigned_zone:
+                lists = lists.filter(traders__assigned_zone=authority.assigned_zone)
+        
+        total_lists = lists.count()
+        pending_lists = lists.filter(status='pending').count()
+        in_progress_lists = lists.filter(status='in_progress').count()
+        completed_lists = lists.filter(status='completed').count()
+        
+        all_traders = TraderProfile.objects.filter(
+            enforcement_lists__in=lists
+        ).distinct()
+        
+        priority_stats = {
+            'critical': {'count': 0, 'traders': []},
+            'high': {'count': 0, 'traders': []},
+            'medium': {'count': 0, 'traders': []},
+            'low': {'count': 0, 'traders': []}
+        }
+        
+        for trader in all_traders:
+            if trader.last_payment_date:
+                days = (today - trader.last_payment_date).days
+            else:
+                days = 30
+            
+            if days > 30:
+                priority_stats['critical']['count'] += 1
+                priority_stats['critical']['traders'].append(trader.id)
+            elif days > 15:
+                priority_stats['high']['count'] += 1
+                priority_stats['high']['traders'].append(trader.id)
+            elif days > 7:
+                priority_stats['medium']['count'] += 1
+                priority_stats['medium']['traders'].append(trader.id)
+            else:
+                priority_stats['low']['count'] += 1
+                priority_stats['low']['traders'].append(trader.id)
+        
+        this_month_created = lists.filter(date__gte=this_month_start).count()
+        this_month_completed = lists.filter(
+            date__gte=this_month_start,
+            status='completed'
+        ).count()
+        
+        completed_lists_with_dates = lists.filter(
+            status='completed',
+            completed_at__isnull=False
+        )
+        
+        avg_resolution_time = 0
+        if completed_lists_with_dates.exists():
+            total_time = 0
+            for el in completed_lists_with_dates:
+                if el.assigned_at:
+                    time_diff = (el.completed_at - el.assigned_at).total_seconds() / 3600
+                    total_time += time_diff
+            avg_resolution_time = round(total_time / completed_lists_with_dates.count(), 1)
+        
+        return {
+            'total_lists': total_lists,
+            'pending_lists': pending_lists,
+            'in_progress_lists': in_progress_lists,
+            'completed_lists': completed_lists,
+            'total_traders': all_traders.count(),
+            'priority_distribution': priority_stats,
+            'this_month': {
+                'lists_created': this_month_created,
+                'lists_completed': this_month_completed,
+                'completion_rate': round((this_month_completed / this_month_created * 100) if this_month_created > 0 else 0, 1)
+            },
+            'avg_resolution_time_hours': avg_resolution_time
+        }
+    
+    @staticmethod
+    def remove_trader_from_list(list_id, trader_id, reason=None):
+        """Remove a trader from an enforcement list"""
+        enforcement_list = EnforcementList.objects.get(id=list_id)
+        trader = TraderProfile.objects.get(id=trader_id)
+        
+        enforcement_list.traders.remove(trader)
+        
+        return {
+            'trader_id': trader.id,
+            'trader_name': trader.user.full_name if trader.user else 'Unknown',
+            'reason': reason or 'Trader removed from enforcement list'
+        }
+    
+    @staticmethod
+    def get_non_compliant_traders(authority_id=None):
+        """Get list of non-compliant traders"""
+        today = timezone.now().date()
+        overdue_cutoff = today - timedelta(days=3)
+        
+        all_traders = TraderProfile.objects.filter(status='active')
+        
+        if authority_id:
+            authority = AuthorityProfile.objects.get(id=authority_id)
+            if authority.assigned_zone:
+                all_traders = all_traders.filter(assigned_zone=authority.assigned_zone)
+        
+        paid_traders = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('trader_id', flat=True).distinct()
+        
+        non_compliant = all_traders.exclude(id__in=paid_traders)
+        
+        result = []
+        for trader in non_compliant:
+            if trader.last_payment_date:
+                days = (today - trader.last_payment_date).days
+            else:
+                days = 30
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if days > 3:
+                penalty = (daily_levy * 0.1) * (days - 3)
+            
+            result.append({
+                'id': trader.id,
+                'trader_id': trader.trader_id_code,
+                'full_name': trader.user.full_name if trader.user else 'Unknown',
+                'phone_number': trader.user.phone_number if trader.user else '',
+                'category': trader.category,
+                'assigned_zone': trader.assigned_zone,
+                'overdue_days': days,
+                'penalty': round(penalty, 2),
+                'total_due': round((days * daily_levy) + penalty, 2),
+                'last_payment_date': trader.last_payment_date
+            })
+        
+        return result
 
 # ============================================================================
 # TRADER OVERRIDE SERVICE
@@ -302,38 +596,41 @@ class AuthorityService:
     
     @staticmethod
     def get_dashboard_stats(authority, zone_filter=None):
-        """Get dashboard statistics for authority"""
+        """
+        Get dashboard statistics for authority.
+        
+        ✅ FIXED: Uses Payment model - no Declaration
+        """
         today = timezone.now().date()
         month_start = today.replace(day=1)
         
-        # Base queryset with zone filter
         trader_qs = TraderProfile.objects.all()
         payment_qs = Payment.objects.filter(status='completed')
-        declaration_qs = Declaration.objects.all()
         
         if zone_filter:
             trader_qs = trader_qs.filter(assigned_zone=zone_filter)
             payment_qs = payment_qs.filter(trader__assigned_zone=zone_filter)
-            declaration_qs = declaration_qs.filter(trader__assigned_zone=zone_filter)
         
         total_traders = trader_qs.count()
         active_traders = trader_qs.filter(status='active').count()
         
+        # ✅ FIXED: Use payment_for_date instead of payment_date
         today_collections = payment_qs.filter(
-            payment_date__date=today
+            payment_for_date=today
         ).aggregate(total=Sum('amount'))['total'] or 0
         
         monthly_collections = payment_qs.filter(
-            payment_date__date__gte=month_start
+            payment_for_date__gte=month_start,
+            payment_for_date__lte=today
         ).aggregate(total=Sum('amount'))['total'] or 0
         
-        current_month = today.month
-        current_year = today.year
-        pending_declarations = declaration_qs.filter(
-            month=current_month,
-            year=current_year,
-            payment_status='pending'
-        ).count()
+        # ✅ FIXED: Count non-compliant traders (haven't paid in 3 days)
+        overdue_cutoff = today - timedelta(days=3)
+        paid_traders = payment_qs.filter(
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('trader_id', flat=True).distinct()
+        
+        non_compliant_count = active_traders - len(paid_traders)
         
         from apps.engagement.models import Appeal
         pending_appeals = Appeal.objects.filter(status='pending').count()
@@ -341,27 +638,33 @@ class AuthorityService:
         return {
             'total_traders': total_traders,
             'active_traders': active_traders,
-            'today_collections': today_collections,
-            'monthly_collections': monthly_collections,
-            'pending_declarations': pending_declarations,
+            'today_collections': float(today_collections),
+            'monthly_collections': float(monthly_collections),
+            'non_compliant_traders': non_compliant_count,
             'pending_appeals': pending_appeals
         }
     
     @staticmethod
     def get_non_compliant_traders():
-        """Get list of non-compliant traders"""
+        """
+        Get list of non-compliant traders.
+        
+        ✅ FIXED: Uses Payment model - no Declaration
+        """
         today = timezone.now().date()
-        current_month = today.month
-        current_year = today.year
+        overdue_cutoff = today - timedelta(days=3)
         
-        declared_traders = Declaration.objects.filter(
-            month=current_month,
-            year=current_year
-        ).values_list('trader_id', flat=True)
+        # Get all active traders
+        all_traders = TraderProfile.objects.filter(status='active')
         
-        non_compliant = TraderProfile.objects.filter(
-            status='active'
-        ).exclude(id__in=declared_traders)
+        # Get traders who have paid in the last 3 days
+        paid_traders = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('trader_id', flat=True).distinct()
+        
+        # Non-compliant traders = active traders who haven't paid
+        non_compliant = all_traders.exclude(id__in=paid_traders)
         
         return non_compliant
     
@@ -397,11 +700,13 @@ class AuthorityService:
             approved=True
         )
         
-        AuditLog.objects.create(
+        AuditLogService.log_action(
             user=authority.user,
             action_type='trader_override',
             description=f"Changed trader {trader.trader_id_code} payment mode from {old_mode} to {new_mode}",
-            details={'trader_id': trader.id, 'old': old_mode, 'new': new_mode}
+            details={'trader_id': trader.id, 'old': old_mode, 'new': new_mode},
+            affected_entity='TraderProfile',
+            affected_id=trader.id
         )
         
         return trader
@@ -425,11 +730,13 @@ class AuthorityService:
             approved=True
         )
         
-        AuditLog.objects.create(
+        AuditLogService.log_action(
             user=authority.user,
             action_type='trader_override',
             description=f"Changed trader {trader.trader_id_code} category from {old_category} to {new_category}",
-            details={'trader_id': trader.id, 'old': old_category, 'new': new_category}
+            details={'trader_id': trader.id, 'old': old_category, 'new': new_category},
+            affected_entity='TraderProfile',
+            affected_id=trader.id
         )
         
         return trader
@@ -453,11 +760,13 @@ class AuthorityService:
             approved=True
         )
         
-        AuditLog.objects.create(
+        AuditLogService.log_action(
             user=authority.user,
             action_type='trader_override',
             description=f"Changed trader {trader.trader_id_code} status from {old_status} to {new_status}",
-            details={'trader_id': trader.id, 'old': old_status, 'new': new_status}
+            details={'trader_id': trader.id, 'old': old_status, 'new': new_status},
+            affected_entity='TraderProfile',
+            affected_id=trader.id
         )
         
         return trader
@@ -492,11 +801,13 @@ class AdminService:
             phone_number=user_data.get('phone_number')
         )
         
-        AuditLog.objects.create(
+        AuditLogService.log_action(
             user=created_by_admin,
             action_type='system_update',
             description=f"Created new authority user: {user.username}",
-            details={'authority_id': authority.id, 'permissions': permissions}
+            details={'authority_id': authority.id, 'permissions': permissions},
+            affected_entity='AuthorityProfile',
+            affected_id=authority.id
         )
         
         return authority
@@ -510,22 +821,24 @@ class AdminService:
         authority.permissions = new_permissions
         authority.save()
         
-        AuditLog.objects.create(
+        AuditLogService.log_action(
             user=admin_user,
             action_type='system_update',
             description=f"Updated permissions for authority {authority.user.username}",
-            details={'old': old_permissions, 'new': new_permissions}
+            details={'old': old_permissions, 'new': new_permissions},
+            affected_entity='AuthorityProfile',
+            affected_id=authority.id
         )
         
         return authority
 
 
 # ============================================================================
-# SYSTEM SETTING SERVICE (NEW)
+# SYSTEM SETTING SERVICE
 # ============================================================================
 
 class SystemSettingService:
-    """Service for managing system-wide settings (Admin & Authority & Trader)"""
+    """Service for managing system-wide settings"""
     
     @staticmethod
     def get_all_settings(category=None):
@@ -577,14 +890,12 @@ class SystemSettingService:
         
         old_value = setting.get_value()
         
-        # Update the setting
         setting.value = value
         setting.updated_at = timezone.now()
         if updated_by:
             setting.updated_by = updated_by
         setting.save()
         
-        # Log the change
         SystemSettingHistory.objects.create(
             setting=setting,
             old_value=old_value,
@@ -593,7 +904,6 @@ class SystemSettingService:
             ip_address=ip_address
         )
         
-        # Also log to audit log
         AuditLogService.log_action(
             user=updated_by.user if updated_by else None,
             action_type='config_change',
@@ -635,27 +945,27 @@ class SystemSettingService:
         """Reset a setting to its default value"""
         try:
             setting = SystemSetting.objects.get(key=key)
-            default_value = setting.value  # Store current default logic here
+            default_value = setting.value
             return SystemSettingService.update_setting(key, default_value, updated_by, ip_address)
         except SystemSetting.DoesNotExist:
             return {'success': False, 'error': f'Setting {key} not found'}
 
 
 # ============================================================================
-# ADMIN SETTINGS SERVICE (Legacy - Use SystemSettingService instead)
+# ADMIN SETTINGS SERVICE (Legacy)
 # ============================================================================
 
 class AdminSettingsService:
-    """Service for managing admin system settings (Legacy - use SystemSettingService)"""
+    """Service for managing admin system settings (Legacy)"""
     
     @staticmethod
     def get_settings():
-        """Get all system settings from database using SystemSetting model"""
+        """Get all system settings"""
         return SystemSettingService.get_all_settings()
     
     @staticmethod
     def update_settings(data, updated_by=None, ip_address=None):
-        """Update system settings using SystemSetting model"""
+        """Update system settings"""
         return SystemSettingService.update_multiple_settings(data, updated_by, ip_address)
 
 
@@ -717,7 +1027,6 @@ class GatewayService:
         if 'is_active' in data:
             gateway.is_active = data['is_active']
         if 'is_default' in data and data['is_default']:
-            # Remove default from other gateways of same type
             Gateway.objects.filter(
                 gateway_type=gateway.gateway_type,
                 is_default=True
@@ -805,22 +1114,24 @@ class ReportService:
     
     @staticmethod
     def get_revenue_report(start_date, end_date):
-        """Get revenue report for date range"""
+        """
+        Get revenue report for date range.
+        
+        ✅ FIXED: Uses Payment model - no Declaration
+        """
         payments = Payment.objects.filter(
             status='completed',
-            payment_date__date__gte=start_date,
-            payment_date__date__lte=end_date
+            payment_for_date__gte=start_date,
+            payment_for_date__lte=end_date
         )
         
         total_revenue = payments.aggregate(total=Sum('amount'))['total'] or 0
         
-        daily_revenue = payments.extra(
-            select={'day': 'DATE(payment_date)'}
-        ).values('day').annotate(
+        daily_revenue = payments.values('payment_for_date').annotate(
             total=Sum('amount')
-        ).order_by('day')
+        ).order_by('payment_for_date')
         
-        daily_revenue_list = [{'day': item['day'], 'total': item['total']} for item in daily_revenue]
+        daily_revenue_list = [{'day': item['payment_for_date'], 'total': item['total']} for item in daily_revenue]
         
         revenue_by_category = payments.values(
             'trader__category'
@@ -836,36 +1147,37 @@ class ReportService:
     
     @staticmethod
     def get_compliance_report(month, year):
-        """Get compliance report for a specific month"""
+        """
+        Get compliance report for a specific month.
+        
+        ✅ FIXED: Uses Payment model - no Declaration
+        """
         total_traders = TraderProfile.objects.filter(status='active').count()
         
-        declared = Declaration.objects.filter(month=month, year=year).values_list('trader_id', flat=True).distinct()
-        declared_count = len(declared)
-        
-        payment_start = datetime(year, month, 1).date()
-        if month == 12:
-            payment_end = datetime(year + 1, 1, 1).date()
-        else:
-            payment_end = datetime(year, month + 1, 1).date()
-        
+        # ✅ FIXED: Count traders who paid at least once this month
         paid_traders = Payment.objects.filter(
             status='completed',
-            payment_date__date__gte=payment_start,
-            payment_date__date__lt=payment_end
+            payment_for_date__year=year,
+            payment_for_date__month=month
         ).values_list('trader_id', flat=True).distinct()
         paid_count = len(paid_traders)
         
-        compliance_rate = (declared_count / total_traders * 100) if total_traders > 0 else 0
-        payment_rate = (paid_count / total_traders * 100) if total_traders > 0 else 0
+        compliance_rate = (paid_count / total_traders * 100) if total_traders > 0 else 0
+        
+        # Total revenue for the month
+        total_revenue = Payment.objects.filter(
+            status='completed',
+            payment_for_date__year=year,
+            payment_for_date__month=month
+        ).aggregate(total=Sum('amount'))['total'] or 0
         
         return {
             'month': month,
             'year': year,
             'total_traders': total_traders,
-            'declared_count': declared_count,
             'paid_count': paid_count,
             'compliance_rate': round(compliance_rate, 2),
-            'payment_rate': round(payment_rate, 2)
+            'total_revenue': float(total_revenue)
         }
     
     @staticmethod
@@ -990,16 +1302,21 @@ class SystemAlertService:
 
 
 # ============================================================================
-# ADMIN REPORT SERVICE (WITH PDF GENERATION)
+# ADMIN REPORT SERVICE (SYSTEM HEALTH ONLY - NO REVENUE)
 # ============================================================================
 
 class AdminReportService:
-    """Service for generating admin reports (System Health, Gateway, Staff Activity)"""
+    """
+    Service for generating admin reports.
+    
+    ✅ ONLY SYSTEM HEALTH - NO REVENUE
+    Revenue reports are handled by AuthorityService/ReportService
+    """
     
     @staticmethod
     def get_system_health_report(start_date, end_date):
         """Generate system health report for date range"""
-        logs = StaffActivityLog.objects.filter(
+        logs = AuditLog.objects.filter(
             created_at__date__gte=start_date,
             created_at__date__lte=end_date
         )
@@ -1011,7 +1328,7 @@ class AdminReportService:
         while current_date <= end_date:
             day_logs = logs.filter(created_at__date=current_date)
             day_actions = day_logs.count()
-            error_actions = day_logs.filter(action_type__icontains='error').count()
+            error_actions = day_logs.filter(success=False).count()
             error_rate = (error_actions / day_actions * 100) if day_actions > 0 else 0
             
             daily_metrics.append({
@@ -1025,14 +1342,14 @@ class AdminReportService:
         active_staff = AuthorityProfile.objects.filter(is_active=True).count()
         avg_daily_actions = total_actions / ((end_date - start_date).days + 1) if total_actions > 0 else 0
         
-        staff_activity = logs.values('staff__full_name', 'staff__id').annotate(
+        staff_activity = logs.values('user__full_name', 'user__id').annotate(
             total_actions=Count('id')
         ).order_by('-total_actions')[:10]
         
         staff_activity_list = []
         for item in staff_activity:
             staff_activity_list.append({
-                'name': item['staff__full_name'] or 'System',
+                'name': item['user__full_name'] or 'System',
                 'actions': item['total_actions']
             })
         
@@ -1074,14 +1391,14 @@ class AdminReportService:
         
         levypesa_status = 'connected' if recent_payments > 0 else 'warning'
         
-        sms_activities = StaffActivityLog.objects.filter(
+        sms_activities = AuditLog.objects.filter(
             action_type='SEND_SMS',
             created_at__gte=timezone.now() - timedelta(minutes=30)
         ).count()
         
         sms_status = 'active' if sms_activities > 0 else 'warning'
         
-        email_activities = StaffActivityLog.objects.filter(
+        email_activities = AuditLog.objects.filter(
             action_type='SEND_EMAIL',
             created_at__gte=timezone.now() - timedelta(minutes=30)
         ).count()
@@ -1112,23 +1429,23 @@ class AdminReportService:
     @staticmethod
     def get_staff_activity_report(start_date, end_date):
         """Generate staff activity report"""
-        logs = StaffActivityLog.objects.filter(
+        logs = AuditLog.objects.filter(
             created_at__date__gte=start_date,
             created_at__date__lte=end_date
         )
         
         total_actions = logs.count()
-        unique_staff = logs.values('staff').distinct().count()
+        unique_staff = logs.values('user').distinct().count()
         avg_daily_actions = total_actions / ((end_date - start_date).days + 1) if total_actions > 0 else 0
         
-        staff_activity = logs.values('staff__full_name', 'staff__id').annotate(
+        staff_activity = logs.values('user__full_name', 'user__id').annotate(
             total_actions=Count('id')
         ).order_by('-total_actions')[:10]
         
         staff_activity_list = []
         for item in staff_activity:
             staff_activity_list.append({
-                'name': item['staff__full_name'] or 'System',
+                'name': item['user__full_name'] or 'System',
                 'actions': item['total_actions']
             })
         
@@ -1156,7 +1473,7 @@ class AdminReportService:
         return {
             'period': {
                 'start_date': start_date.strftime('%Y-%m-%d'),
-                'end_date': end_date.strftime('%Y-%m-d'),
+                'end_date': end_date.strftime('%Y-%m-%d'),
                 'total_days': (end_date - start_date).days + 1
             },
             'summary': {
@@ -1171,7 +1488,7 @@ class AdminReportService:
     
     @staticmethod
     def get_general_report(start_date, end_date, include_sections=None):
-        """Generate comprehensive general report for admin"""
+        """Generate comprehensive general report for admin (NO REVENUE)"""
         if include_sections is None:
             include_sections = ['system_health', 'gateway', 'activity']
         
@@ -1194,6 +1511,8 @@ class AdminReportService:
         if 'activity' in include_sections:
             report['sections']['activity'] = AdminReportService.get_staff_activity_report(start_date, end_date)
         
+        # ✅ NO REVENUE IN ADMIN REPORTS
+        
         return report
     
     # ============================================================================
@@ -1202,7 +1521,7 @@ class AdminReportService:
     
     @staticmethod
     def generate_pdf_report(report_data, start_date, end_date):
-        """Generate PDF report as formal letter"""
+        """Generate PDF report as formal letter (NO REVENUE)"""
         buffer = BytesIO()
         
         doc = SimpleDocTemplate(
@@ -1212,7 +1531,7 @@ class AdminReportService:
             bottomMargin=2*cm,
             leftMargin=2.5*cm,
             rightMargin=2.5*cm,
-            title=f"DMS Report {start_date} to {end_date}"
+            title=f"DMS System Report {start_date} to {end_date}"
         )
         
         styles = getSampleStyleSheet()
@@ -1269,7 +1588,7 @@ class AdminReportService:
         
         # Metadata
         metadata_data = [
-            ["Report Type:", "General System Report"],
+            ["Report Type:", "System Health Report"],
             ["Generated On:", timezone.now().strftime("%d %B %Y, %H:%M:%S")],
             ["Generated By:", "DMS Administrator"],
             ["Total Days:", str(report_data.get('period', {}).get('total_days', 0))]
@@ -1391,7 +1710,7 @@ class AdminReportService:
                 story.append(staff_table)
                 story.append(Spacer(1, 15))
         
-        # Conclusion
+        # Conclusion (NO REVENUE MENTIONED)
         story.append(Paragraph("5. CONCLUSION", section_title_style))
         story.append(Paragraph("The DMS system has performed optimally during the reporting period. All critical services are operational, and staff activity remains consistent.", body_style))
         story.append(Spacer(1, 10))
@@ -1399,7 +1718,7 @@ class AdminReportService:
         # Footer
         story.append(Spacer(1, 20))
         story.append(Paragraph("<hr/>", styles['Normal']))
-        footer_text = f"<font size=8 color='#999999'>DMS System Report | Generated on {timezone.now().strftime('%d %B %Y, %H:%M:%S')} | Confidential</font>"
+        footer_text = f"<font size=8 color='#999999'>DMS System Health Report | Generated on {timezone.now().strftime('%d %B %Y, %H:%M:%S')} | Confidential - System Administration Only</font>"
         story.append(Paragraph(footer_text, styles['Normal']))
         
         doc.build(story)

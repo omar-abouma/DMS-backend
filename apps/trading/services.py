@@ -1,4 +1,6 @@
-# apps/trading/services.py - COMPLETE WORKING VERSION WITH DAILY PAYMENT TRACKING
+# apps/trading/services.py - COMPLETE CLEAN VERSION
+# PURE FIXED LEVY SYSTEM - NO DECLARATION
+
 import os
 import requests
 import json
@@ -22,22 +24,26 @@ from reportlab.lib.utils import ImageReader
 from reportlab.lib.colors import HexColor
 from xhtml2pdf import pisa
 
-# Import pdfkit for better PDF generation
 try:
     import pdfkit
     PDFKIT_AVAILABLE = True
 except ImportError:
     PDFKIT_AVAILABLE = False
-    print("[PDF] pdfkit not installed. Install with: pip install pdfkit")
+    print("[PDF] pdfkit not installed")
 
-from apps.core.models import TraderProfile, PaymentMode, LevyCategory, InAppNotification
-from apps.core.services import NotificationService, PenaltyConfigService, DeclarationSettingsService
-from .models import Payment, Declaration, DigitalReceipt, TransactionLog, PaymentSchedule, DailyPaymentRecord
+from apps.core.models import TraderProfile, PaymentMode, LevyCategory, AuthorityProfile
+from apps.core.services import NotificationService
+from apps.management.models import NotificationLog
+from .models import (
+    Payment, DigitalReceipt, TransactionLog, Excuse
+)
 
 
-# Helper function to convert Decimal for JSON serialization
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
 def convert_decimal_for_json(obj):
-    """Convert Decimal objects to float for JSON serialization"""
     if isinstance(obj, Decimal):
         return float(obj)
     elif isinstance(obj, dict):
@@ -50,7 +56,7 @@ def convert_decimal_for_json(obj):
 
 
 # ============================================================================
-# EMAIL SERVICE - WITH PROPER TEMPLATE
+# EMAIL SERVICE
 # ============================================================================
 
 class EmailService:
@@ -58,35 +64,21 @@ class EmailService:
     
     @staticmethod
     def send_payment_confirmation(payment, receipt):
-        """
-        Send payment confirmation email with the exact structure requested.
-        Email format matches the required design:
-        - DIGITAL MICRO-LEVY SYSTEM (DMS) header
-        - PAYMENT CONFIRMATION subtitle
-        - Dashed line separator
-        - Dear [NAME] in uppercase
-        - Payment details with dividers
-        """
         try:
             trader = payment.trader
             user = trader.user
             
-            # Format the trader name in uppercase as requested
             trader_name_upper = user.full_name.upper() if user.full_name else "VALUED CUSTOMER"
             
-            # Format date
             if payment.payment_date:
                 formatted_date = payment.payment_date.strftime('%Y-%m-%dT%H:%M:%S.%f+00:00')
             else:
                 formatted_date = timezone.now().strftime('%Y-%m-%dT%H:%M:%S.%f+00:00')
             
-            # Format amount
             formatted_amount = f"{int(payment.amount):,}".replace(',', ',')
             
-            # Build email subject
             subject = "DIGITAL MICRO-LEVY SYSTEM (DMS) - PAYMENT CONFIRMATION"
             
-            # Plain text version - EXACT format as requested
             plain_message = f"""
 DIGITAL MICRO-LEVY SYSTEM (DMS)
 PAYMENT CONFIRMATION
@@ -112,7 +104,6 @@ Best regards,
 DMS Team
 """
             
-            # HTML version with professional styling
             html_message = f"""
 <!DOCTYPE html>
 <html>
@@ -272,7 +263,6 @@ DMS Team
 </html>
 """
             
-            # Send email using Django's send_mail
             send_mail(
                 subject=subject,
                 message=plain_message,
@@ -289,8 +279,12 @@ DMS Team
             return False
 
 
+# ============================================
+# LEVYPESA SERVICE
+# ============================================
+
 class LevypesaService:
-    """Levypesa Payment Gateway Service - Using correct API format"""
+    """Levypesa Payment Gateway Service"""
     
     def __init__(self):
         self.base_url = settings.LEVYPESA_CONFIG.get('BASE_URL')
@@ -301,7 +295,6 @@ class LevypesaService:
         self.test_mode = settings.LEVYPESA_CONFIG.get('TEST_MODE', True)
     
     def initiate_payment(self, amount, phone_number, reference):
-        """POST /payments/initiate/ - DMS sends request, Levypesa returns checkout_id"""
         if self.test_mode:
             result = {
                 'success': True,
@@ -309,7 +302,6 @@ class LevypesaService:
                 'status': 'pending',
                 'customer_name': 'Test Customer'
             }
-            
             try:
                 TransactionLog.objects.create(
                     transaction_id=result.get('checkout_id', ''),
@@ -320,17 +312,14 @@ class LevypesaService:
                 )
             except Exception as log_error:
                 print(f"Logging error: {log_error}")
-            
             return result
         
         url = f"{self.base_url}/api/gateway/v1/payments/initiate/"
-        
         data = {
             'phone': phone_number,
             'amount': float(amount),
             'reference': reference
         }
-        
         headers = {
             'X-API-KEY': self.api_key,
             'Content-Type': 'application/json'
@@ -342,7 +331,6 @@ class LevypesaService:
         
         try:
             response = requests.post(url, json=data, headers=headers, timeout=30)
-            
             print(f"Response Status: {response.status_code}")
             print(f"Response Text: {response.text[:500] if response.text else 'Empty'}")
             
@@ -387,14 +375,12 @@ class LevypesaService:
             return {'success': False, 'error': str(e)}
     
     def confirm_payment(self, checkout_id, pin):
-        """POST /payments/confirm/ - Use checkout_id and PIN"""
         if self.test_mode:
             result = {
                 'success': True, 
                 'status': 'success', 
                 'transaction_reference': str(uuid.uuid4())
             }
-            
             try:
                 TransactionLog.objects.create(
                     transaction_id=result.get('transaction_reference', ''),
@@ -405,16 +391,13 @@ class LevypesaService:
                 )
             except Exception as log_error:
                 print(f"Logging error: {log_error}")
-            
             return result
         
         url = f"{self.base_url}/api/gateway/v1/payments/confirm/"
-        
         data = {
             'checkout_id': checkout_id,
             'pin': pin
         }
-        
         headers = {
             'X-API-KEY': self.api_key,
             'Content-Type': 'application/json'
@@ -425,7 +408,6 @@ class LevypesaService:
         
         try:
             response = requests.post(url, json=data, headers=headers, timeout=30)
-            
             print(f"Response Status: {response.status_code}")
             print(f"Response Text: {response.text[:500] if response.text else 'Empty'}")
             
@@ -471,7 +453,6 @@ class LevypesaService:
             return {'success': False, 'error': str(e)}
     
     def get_merchant_balance(self):
-        """GET /merchant/balance/"""
         if self.test_mode:
             return {'success': True, 'balance': 1000000, 'merchant_name': 'DMS', 'currency': 'TZS'}
         
@@ -480,15 +461,12 @@ class LevypesaService:
         
         try:
             response = requests.get(url, headers=headers, timeout=30)
-            
             if not response.text:
                 return {'success': False, 'error': 'Empty response from Levypesa'}
-            
             try:
                 result = response.json()
             except json.JSONDecodeError:
                 return {'success': False, 'error': 'Invalid JSON response'}
-            
             if response.status_code == 200:
                 return {
                     'success': True,
@@ -502,7 +480,6 @@ class LevypesaService:
             return {'success': False, 'error': str(e)}
     
     def get_merchant_transactions(self, start_date=None, end_date=None):
-        """GET /merchant/transactions/"""
         if self.test_mode:
             return {'success': True, 'transactions': [], 'total_transactions': 0, 'total_amount': 0}
         
@@ -516,15 +493,12 @@ class LevypesaService:
         
         try:
             response = requests.get(url, headers=headers, params=params, timeout=30)
-            
             if not response.text:
                 return {'success': False, 'error': 'Empty response from Levypesa'}
-            
             try:
                 result = response.json()
             except json.JSONDecodeError:
                 return {'success': False, 'error': 'Invalid JSON response'}
-            
             if response.status_code == 200:
                 return {
                     'success': True,
@@ -539,355 +513,67 @@ class LevypesaService:
             return {'success': False, 'error': str(e)}
 
 
-class GoldenRuleService:
-    """Golden Rule Calculation - LEVY = MAX(Percentage, Minimum)"""
-    
-    @staticmethod
-    def calculate_percentage(sales, category_percent):
-        """Calculate percentage levy"""
-        return (sales * category_percent) / 100
-    
-    @staticmethod
-    def calculate_minimum(daily_minimum, days_in_month):
-        """Calculate minimum levy (monthly)"""
-        return daily_minimum * days_in_month
-    
-    @staticmethod
-    def get_final_levy(percentage, minimum):
-        """Get final levy - take the HIGHER"""
-        return max(percentage, minimum)
-    
-    @staticmethod
-    def calculate_levy(category, sales, days_in_month):
-        """Complete levy calculation using Golden Rule"""
-        try:
-            category_obj = LevyCategory.objects.get(code=category, is_active=True)
-            category_percent = float(category_obj.percentage)
-            daily_minimum = float(category_obj.daily_minimum)
-        except LevyCategory.DoesNotExist:
-            levy_rules = settings.LEVY_CATEGORIES.get(category, {})
-            category_percent = levy_rules.get('percentage', 1)
-            daily_minimum = levy_rules.get('daily_minimum', 500)
-        
-        percentage = GoldenRuleService.calculate_percentage(sales, category_percent)
-        minimum = GoldenRuleService.calculate_minimum(daily_minimum, days_in_month)
-        final_levy = GoldenRuleService.get_final_levy(percentage, minimum)
-        
-        return {
-            'percentage': round(percentage, 2),
-            'minimum': round(minimum, 2),
-            'final_levy': round(final_levy, 2),
-            'rule_applied': 'percentage' if percentage > minimum else 'minimum'
-        }
-    
-    @staticmethod
-    def calculate_daily_amount(monthly_levy, days_in_month):
-        """Calculate daily payment amount"""
-        if days_in_month <= 0:
-            return monthly_levy
-        return monthly_levy / days_in_month
-    
-    @staticmethod
-    def get_payment_amount(monthly_levy, payment_mode, days_in_month=30):
-        """Get amount based on payment mode"""
-        if payment_mode == 'daily':
-            if days_in_month <= 0:
-                return monthly_levy
-            return monthly_levy / days_in_month
-        else:
-            return monthly_levy
-
-
-class DeclarationService:
-    """Service for monthly declarations"""
-    
-    @staticmethod
-    def submit_declaration(trader_id, month, year, declared_sales, days_in_month):
-        """Submit monthly declaration"""
-        trader = TraderProfile.objects.get(id=trader_id)
-        
-        levy_result = GoldenRuleService.calculate_levy(
-            trader.category,
-            declared_sales,
-            days_in_month
-        )
-        
-        declaration = Declaration.objects.create(
-            trader=trader,
-            month=month,
-            year=year,
-            days_in_month=days_in_month,
-            declared_sales=declared_sales,
-            calculated_percentage=levy_result['percentage'],
-            calculated_minimum=levy_result['minimum'],
-            calculated_levy=levy_result['final_levy'],
-            rule_applied=levy_result['rule_applied'],
-            payment_status='pending'
-        )
-        
-        # ========== NEW: Create daily payment records for daily mode ==========
-        if trader.payment_mode == 'daily':
-            daily_levy = levy_result['final_levy'] / days_in_month if days_in_month > 0 else 0
-            for day in range(1, days_in_month + 1):
-                try:
-                    payment_date = datetime(year, month, day).date()
-                    DailyPaymentRecord.objects.get_or_create(
-                        declaration=declaration,
-                        payment_date=payment_date,
-                        defaults={
-                            'amount': daily_levy,
-                            'status': 'pending'
-                        }
-                    )
-                except ValueError:
-                    continue
-            print(f"[DECLARATION] Created {days_in_month} daily payment records")
-        # ======================================================================
-        
-        daily_amount = levy_result['final_levy'] / days_in_month if days_in_month > 0 else 0
-        payment_mode_display = 'Daily' if trader.payment_mode == 'daily' else 'Monthly'
-        amount_display = daily_amount if trader.payment_mode == 'daily' else levy_result['final_levy']
-        period_display = 'every day' if trader.payment_mode == 'daily' else 'as a one-time payment'
-        
-        message = f"Declaration received for {month}/{year}. Sales: {declared_sales:,.0f} TZS. Your levy is {amount_display:,.0f} TZS {period_display}."
-        NotificationService.send_sms(trader.user.phone_number, message, recipient=trader.user)
-        
-        DeclarationService.update_payment_schedule(declaration)
-        
-        return declaration, levy_result
-    
-    @staticmethod
-    def update_payment_schedule(declaration):
-        """Update or create payment schedule for trader"""
-        trader = declaration.trader
-        
-        try:
-            payment_mode = PaymentMode.objects.get(code=trader.payment_mode, is_active=True)
-        except PaymentMode.DoesNotExist:
-            payment_mode = PaymentMode.objects.filter(is_default=True).first()
-            if not payment_mode:
-                payment_mode = PaymentMode.objects.first()
-        
-        if payment_mode:
-            period_amount = payment_mode.calculate_period_amount(declaration.calculated_levy)
-            
-            today = timezone.now().date()
-            if payment_mode.code == 'daily':
-                next_due = today + timedelta(days=1)
-                period_start = today
-                period_end = today + timedelta(days=1)
-            elif payment_mode.code == 'weekly':
-                days_until_next = (7 - today.weekday()) % 7
-                if days_until_next == 0:
-                    days_until_next = 7
-                next_due = today + timedelta(days=days_until_next)
-                period_start = today
-                period_end = today + timedelta(days=7)
-            else:
-                if today.day == 1:
-                    next_due = today + timedelta(days=32)
-                    next_due = next_due.replace(day=1)
-                else:
-                    next_due = today.replace(day=1) + timedelta(days=32)
-                    next_due = next_due.replace(day=1)
-                period_start = today
-                period_end = next_due - timedelta(days=1)
-            
-            schedule, created = PaymentSchedule.objects.update_or_create(
-                trader=trader,
-                defaults={
-                    'payment_mode': payment_mode,
-                    'next_payment_due': next_due,
-                    'current_period_start': period_start,
-                    'current_period_end': period_end,
-                    'current_period_amount': period_amount,
-                    'is_active': True
-                }
-            )
-            return schedule
-        
-        return None
-    
-    @staticmethod
-    def get_current_month_status(trader_id):
-        """Get current month declaration status"""
-        now = timezone.now()
-        current_month = now.month
-        current_year = now.year
-        
-        try:
-            declaration = Declaration.objects.get(
-                trader_id=trader_id,
-                month=current_month,
-                year=current_year
-            )
-            
-            if current_month == 12:
-                last_day = datetime(current_year + 1, 1, 1) - timedelta(days=1)
-            else:
-                last_day = datetime(current_year, current_month + 1, 1) - timedelta(days=1)
-            days_remaining = max(0, (last_day.date() - now.date()).days)
-            
-            # ========== NEW: Get daily payment progress ==========
-            days_paid = DailyPaymentRecord.objects.filter(
-                declaration=declaration,
-                status='paid'
-            ).count()
-            daily_levy = declaration.calculated_levy / declaration.days_in_month if declaration.days_in_month > 0 else 0
-            completion_percentage = (days_paid / declaration.days_in_month * 100) if declaration.days_in_month > 0 else 0
-            # ====================================================
-            
-            return {
-                'has_declared': True,
-                'declared_sales': declaration.declared_sales,
-                'calculated_levy': declaration.calculated_levy,
-                'daily_levy': daily_levy,
-                'days_paid': days_paid,
-                'days_in_month': declaration.days_in_month,
-                'completion_percentage': round(completion_percentage, 2),
-                'payment_status': declaration.payment_status,
-                'declared_date': declaration.declared_date,
-                'days_remaining': days_remaining,
-                'is_overridden': getattr(declaration, 'is_overridden', False),
-                'override_reason': getattr(declaration, 'override_reason', None)
-            }
-        except Declaration.DoesNotExist:
-            if current_month == 12:
-                last_day = datetime(current_year + 1, 1, 1) - timedelta(days=1)
-            else:
-                last_day = datetime(current_year, current_month + 1, 1) - timedelta(days=1)
-            days_remaining = max(0, (last_day.date() - now.date()).days)
-            
-            return {
-                'has_declared': False,
-                'declaration_deadline': f"{current_month}/25-{last_day.day}",
-                'days_remaining': days_remaining
-            }
-    
-    @staticmethod
-    def get_declaration_history(trader_id):
-        """Get all declarations for a trader"""
-        declarations = Declaration.objects.filter(trader_id=trader_id).order_by('-year', '-month')
-        
-        result = []
-        for d in declarations:
-            daily_amount = d.calculated_levy / d.days_in_month if d.days_in_month > 0 else 0
-            
-            # ========== NEW: Get days paid for daily mode ==========
-            days_paid = 0
-            if d.trader.payment_mode == 'daily':
-                days_paid = DailyPaymentRecord.objects.filter(
-                    declaration=d,
-                    status='paid'
-                ).count()
-            # ======================================================
-            
-            result.append({
-                'id': d.id,
-                'month': d.month,
-                'year': d.year,
-                'declared_sales': d.declared_sales,
-                'calculated_levy': d.calculated_levy,
-                'payment_status': d.payment_status,
-                'rule_applied': getattr(d, 'rule_applied', 'percentage'),
-                'penalty': getattr(d, 'penalty', 0),
-                'declared_date': d.declared_date,
-                'daily_amount': round(daily_amount, 2),
-                'days_paid': days_paid,
-                'days_in_month': d.days_in_month,
-                'is_overridden': getattr(d, 'is_overridden', False)
-            })
-        
-        return result
-    
-    @staticmethod
-    def get_declaration_by_id(declaration_id, trader_id=None):
-        """Get declaration by ID with optional trader check"""
-        query = Declaration.objects.filter(id=declaration_id)
-        if trader_id:
-            query = query.filter(trader_id=trader_id)
-        
-        try:
-            return query.first()
-        except Declaration.DoesNotExist:
-            return None
-    
-    @staticmethod
-    def check_for_penalties():
-        """Automatically apply penalties to overdue declarations"""
-        today = timezone.now().date()
-        
-        settings = DeclarationSettingsService.get_settings()
-        
-        overdue_declarations = Declaration.objects.filter(
-            payment_status='pending',
-            is_overridden=False
-        )
-        
-        penalty_count = 0
-        for declaration in overdue_declarations:
-            if declaration.year < today.year or (declaration.year == today.year and declaration.month < today.month):
-                penalty_config = PenaltyConfigService.get_penalty_for_category(declaration.trader.category)
-                
-                if penalty_config and penalty_config.is_active:
-                    penalty_amount = PenaltyConfigService.calculate_penalty(penalty_config, declaration.calculated_levy)
-                    
-                    if penalty_amount > 0:
-                        declaration.penalty = penalty_amount
-                        declaration.payment_status = 'overdue'
-                        declaration.save()
-                        penalty_count += 1
-                        
-                        NotificationService.send_sms(
-                            declaration.trader.user.phone_number,
-                            f"URGENT: Your levy of {declaration.calculated_levy:,.0f} TZS is overdue. Penalty of {penalty_amount:,.0f} TZS has been added.",
-                            recipient=declaration.trader.user
-                        )
-        
-        return penalty_count
-
-
-# ============================================================================
-# RECEIPT SERVICE - COMPLETE PRODUCTION SECTION
-# ============================================================================
+# ============================================
+# RECEIPT SERVICE
+# ============================================
 
 class ReceiptService:
     """Complete Receipt Service - Generates receipt for both Trader App and Web Portal"""
     
-    # DMS Brand Colors
     PRIMARY_COLOR = '#1A5F7A'
     SECONDARY_COLOR = '#E8B30F'
     
     @classmethod
     def _get_trader_name(cls, user):
-        """Get trader name - PRIORITIZE full_name field from User model"""
         if user.full_name and user.full_name.strip():
             return user.full_name.strip()
-        
         if user.get_full_name() and user.get_full_name().strip():
             return user.get_full_name().strip()
-        
         if user.username and not user.username.replace('+', '').replace('-', '').isdigit():
             return user.username.title()
-        
         if user.email and '@' in user.email:
             email_name = user.email.split('@')[0]
             if email_name and not email_name.isdigit():
                 return email_name.title()
-        
         return f"Trader_{user.id}"
     
     @classmethod
+    def _generate_qr_base64(cls, receipt_number):
+        try:
+            qr = qrcode.QRCode(box_size=6, border=2)
+            qr.add_data(f"https://dms.go.tz/verify/{receipt_number}")
+            qr.make()
+            qr_img = qr.make_image(fill_color=cls.PRIMARY_COLOR, back_color="white")
+            buffer = BytesIO()
+            qr_img.save(buffer, format='PNG')
+            buffer.seek(0)
+            return base64.b64encode(buffer.getvalue()).decode('utf-8')
+        except Exception as e:
+            print(f"QR base64 generation error: {e}")
+            return ""
+    
+    @classmethod
+    def _generate_qr_code(cls, receipt_number):
+        try:
+            qr = qrcode.QRCode(box_size=6, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+            qr.add_data(f"https://dms.go.tz/verify/{receipt_number}")
+            qr.make()
+            qr_img = qr.make_image(fill_color=cls.PRIMARY_COLOR, back_color="white")
+            buffer = BytesIO()
+            qr_img.save(buffer, format='PNG')
+            buffer.seek(0)
+            return buffer.getvalue()
+        except Exception as e:
+            print(f"QR Code generation error: {e}")
+            return None
+    
+    @classmethod
     def _get_receipt_context(cls, receipt):
-        """Get context data for receipt template"""
         trader = receipt.trader
         user = trader.user
-        
         trader_name = cls._get_trader_name(user)
         qr_base64 = cls._generate_qr_base64(receipt.receipt_number)
-        
         generated_at = receipt.generated_at or timezone.now()
-        
         return {
             'receipt': receipt,
             'receipt_number': receipt.receipt_number,
@@ -912,44 +598,7 @@ class ReceiptService:
         }
     
     @classmethod
-    def _render_html_template(cls, receipt):
-        """Render receipt HTML using the DMS receipt template from media/receipts/dms_receipt.html"""
-        context = cls._get_receipt_context(receipt)
-        
-        # Load template from media/receipts/dms_receipt.html
-        template_path = os.path.join(settings.MEDIA_ROOT, 'receipts/dms_receipt.html')
-        
-        template_content = None
-        if os.path.exists(template_path):
-            with open(template_path, 'r', encoding='utf-8') as f:
-                template_content = f.read()
-        
-        # If template not found, use the embedded template
-        if not template_content:
-            template_content = cls._get_embedded_html_template()
-        
-        # Replace placeholders
-        html = template_content
-        placeholders = {
-            '{{ receipt_number }}': str(context.get('receipt_number', '')),
-            '{{ trader_name }}': str(context.get('trader_name', '')),
-            '{{ trader_phone }}': str(context.get('trader_phone', '')),
-            '{{ trader_id }}': str(context.get('trader_id', '')),
-            '{{ amount_formatted }}': str(context.get('amount_formatted', '0')),
-            '{{ payment_method_display }}': str(context.get('payment_method_display', '')),
-            '{{ transaction_id }}': str(context.get('transaction_id', 'N/A')),
-            '{{ date_formatted }}': str(context.get('date_formatted', '')),
-            '{{ qr_code_base64 }}': str(context.get('qr_code_base64', '')),
-        }
-        
-        for placeholder, value in placeholders.items():
-            html = html.replace(placeholder, value)
-        
-        return html
-    
-    @classmethod
     def _get_embedded_html_template(cls):
-        """Embedded HTML template (same as media/receipts/dms_receipt.html)"""
         return """
 <!DOCTYPE html>
 <html>
@@ -1004,7 +653,6 @@ class ReceiptService:
             z-index: 1;
         }
         
-        /* Header */
         .header {
             text-align: center;
             margin-bottom: 20px;
@@ -1042,7 +690,6 @@ class ReceiptService:
             margin-bottom: 16px;
         }
         
-        /* Receipt Number - Below header, before lines */
         .receipt-number-row {
             margin-bottom: 12px;
         }
@@ -1060,7 +707,6 @@ class ReceiptService:
             letter-spacing: 1px;
         }
         
-        /* Two Lines - Primary and Secondary together */
         .lines-container {
             margin: 8px 0 20px 0;
         }
@@ -1074,7 +720,6 @@ class ReceiptService:
             border-top: 1px solid #E8B30F;
         }
         
-        /* Payment Details - All left aligned */
         .payment-details {
             margin: 0 0 20px 0;
         }
@@ -1103,7 +748,6 @@ class ReceiptService:
             padding-left: 8px;
         }
         
-        /* QR Code */
         .qr-section {
             text-align: center;
             margin: 20px 0;
@@ -1128,7 +772,6 @@ class ReceiptService:
             margin-top: 8px;
         }
         
-        /* Footer - No line above */
         .footer {
             text-align: center;
             margin-top: 0;
@@ -1244,19 +887,40 @@ class ReceiptService:
 </html>
 """
     
-    # ============================================================
-    # PDF GENERATION - MAIN METHOD (CORRECTED DOWNLOAD FLOW)
-    # ============================================================
+    @classmethod
+    def _render_html_template(cls, receipt):
+        context = cls._get_receipt_context(receipt)
+        
+        template_path = os.path.join(settings.MEDIA_ROOT, 'receipts/dms_receipt.html')
+        
+        template_content = None
+        if os.path.exists(template_path):
+            with open(template_path, 'r', encoding='utf-8') as f:
+                template_content = f.read()
+        
+        if not template_content:
+            template_content = cls._get_embedded_html_template()
+        
+        html = template_content
+        placeholders = {
+            '{{ receipt_number }}': str(context.get('receipt_number', '')),
+            '{{ trader_name }}': str(context.get('trader_name', '')),
+            '{{ trader_phone }}': str(context.get('trader_phone', '')),
+            '{{ trader_id }}': str(context.get('trader_id', '')),
+            '{{ amount_formatted }}': str(context.get('amount_formatted', '0')),
+            '{{ payment_method_display }}': str(context.get('payment_method_display', '')),
+            '{{ transaction_id }}': str(context.get('transaction_id', 'N/A')),
+            '{{ date_formatted }}': str(context.get('date_formatted', '')),
+            '{{ qr_code_base64 }}': str(context.get('qr_code_base64', '')),
+        }
+        
+        for placeholder, value in placeholders.items():
+            html = html.replace(placeholder, value)
+        
+        return html
     
     @classmethod
     def _generate_pdf(cls, receipt):
-        """
-        Generate PDF using ReportLab
-        - Logo with border radius (rounded corners)
-        - Receipt number TITLE ABOVE the value (No Overlap)
-        - Single column layout
-        - Grey text for labels, Black text for values, Primary color for Amount
-        """
         buffer = BytesIO()
         width, height = A5
         
@@ -1267,12 +931,8 @@ class ReceiptService:
         text_grey = HexColor('#666666')
         text_black = HexColor('#212121')
         
-        # Start top down cleanly
         y = height - 30
         
-        # ============================================================
-        # 1. DMS LOGO BOX WITH BORDER RADIUS
-        # ============================================================
         logo_size = 50
         logo_x = (width / 2) - (logo_size / 2)
         c.setFillColor(primary)
@@ -1282,9 +942,6 @@ class ReceiptService:
         c.drawCentredString(width / 2, y - (logo_size / 2) - 5, "DMS")
         y -= (logo_size + 20)
         
-        # ============================================================
-        # 2. TITLE SECTION
-        # ============================================================
         c.setFillColor(primary)
         c.setFont('Helvetica-Bold', 11)
         c.drawCentredString(width / 2, y, "DIGITAL MICRO-LEVY SYSTEM")
@@ -1295,36 +952,26 @@ class ReceiptService:
         c.drawCentredString(width / 2, y, "OFFICIAL PAYMENT RECEIPT")
         y -= 25
         
-        # ============================================================
-        # 3. RECEIPT NUMBER - TITLE ABOVE, VALUE BELOW (FIXED)
-        # ============================================================
         c.setFillColor(text_grey)
         c.setFont('Helvetica-Bold', 7)
         c.drawString(25, y, "RECEIPT NUMBER")
-        y -= 14  
+        y -= 14
         
         c.setFillColor(primary)
         c.setFont('Helvetica-Bold', 11)
         c.drawString(25, y, receipt.receipt_number)
-        y -= 15  
+        y -= 15
         
-        # ============================================================
-        # 4. TWO LINES (Primary: Blue 2px, Secondary: Gold 1px)
-        # ============================================================
         c.setStrokeColor(primary)
         c.setLineWidth(2)
         c.line(25, y, width - 25, y)
-        
-        y -= 4  
+        y -= 4
         
         c.setStrokeColor(secondary)
         c.setLineWidth(1)
         c.line(25, y, width - 25, y)
-        y -= 25  
+        y -= 25
         
-        # ============================================================
-        # 5. PAYMENT DETAILS - SINGLE COLUMN (FIXED SPACING & ALIGNMENT)
-        # ============================================================
         trader = receipt.trader
         user = trader.user
         trader_name = cls._get_trader_name(user)
@@ -1341,12 +988,10 @@ class ReceiptService:
         ]
         
         for label, value in details:
-            # Label - Grey text
             c.setFillColor(text_grey)
             c.setFont('Helvetica-Bold', 8)
             c.drawString(25, y, f"{label}:")
             
-            # Value - Black text (except AMOUNT which is Primary color)
             if label == "AMOUNT":
                 c.setFillColor(primary)
                 c.setFont('Helvetica-Bold', 9)
@@ -1354,15 +999,11 @@ class ReceiptService:
                 c.setFillColor(text_black)
                 c.setFont('Helvetica', 8)
             
-            # X coordinate at 115 gives plenty of space for long labels
             c.drawString(115, y, value)
-            y -= 16  
+            y -= 16
         
         y -= 10
         
-        # ============================================================
-        # 6. QR CODE (Centered)
-        # ============================================================
         qr = qrcode.QRCode(box_size=4, border=1)
         qr.add_data(f"https://dms.go.tz/verify/{receipt.receipt_number}")
         qr.make()
@@ -1383,9 +1024,6 @@ class ReceiptService:
         c.drawCentredString(width / 2, y, "Scan to verify receipt authenticity")
         y -= 25
         
-        # ============================================================
-        # 7. FOOTER (No line above)
-        # ============================================================
         c.setFillColor(primary)
         c.setFont('Helvetica-Bold', 9)
         c.drawCentredString(width / 2, y, "Thank you for using DMS!")
@@ -1401,56 +1039,11 @@ class ReceiptService:
         
         c.save()
         
-        # CRITICAL RECOVERY: Rewind byte buffer stream to index 0 
-        # Without this line, ContentFile reads a 0-byte chunk, creating broken, undownloadable files.
         buffer.seek(0)
         return buffer.getvalue()
     
-    # ============================================================
-    # QR CODE METHODS
-    # ============================================================
-    
-    @classmethod
-    def _generate_qr_base64(cls, receipt_number):
-        """Generate QR code as base64 string for HTML embedding"""
-        try:
-            qr = qrcode.QRCode(box_size=6, border=2)
-            qr.add_data(f"https://dms.go.tz/verify/{receipt_number}")
-            qr.make()
-            qr_img = qr.make_image(fill_color=cls.PRIMARY_COLOR, back_color="white")
-            
-            buffer = BytesIO()
-            qr_img.save(buffer, format='PNG')
-            buffer.seek(0)
-            
-            return base64.b64encode(buffer.getvalue()).decode('utf-8')
-        except Exception as e:
-            print(f"QR base64 generation error: {e}")
-            return ""
-    
-    @classmethod
-    def _generate_qr_code(cls, receipt_number):
-        """Generate QR code as PNG bytes for file storage"""
-        try:
-            qr = qrcode.QRCode(box_size=6, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
-            qr.add_data(f"https://dms.go.tz/verify/{receipt_number}")
-            qr.make()
-            qr_img = qr.make_image(fill_color=cls.PRIMARY_COLOR, back_color="white")
-            buffer = BytesIO()
-            qr_img.save(buffer, format='PNG')
-            buffer.seek(0)
-            return buffer.getvalue()
-        except Exception as e:
-            print(f"QR Code generation error: {e}")
-            return None
-    
-    # ============================================================
-    # RECEIPT GENERATION
-    # ============================================================
-    
     @classmethod
     def generate_receipt(cls, payment_id):
-        """Generate complete digital receipt for a successful payment"""
         payment = Payment.objects.select_related('trader', 'trader__user').get(id=payment_id)
         
         existing_receipt = DigitalReceipt.objects.filter(payment=payment).first()
@@ -1469,7 +1062,8 @@ class ReceiptService:
             transaction_id=payment.transaction_id or '',
             checkout_id=payment.checkout_id or '',
             status='completed',
-            generated_at=timezone.now()
+            generated_at=timezone.now(),
+            payment_date=payment.payment_for_date
         )
         
         qr_image = cls._generate_qr_code(receipt_number)
@@ -1495,13 +1089,8 @@ class ReceiptService:
         random_part = uuid.uuid4().hex[:6].upper()
         return f"DMS-{date_str}-{random_part}"
     
-    # ============================================================
-    # PUBLIC METHODS
-    # ============================================================
-    
     @classmethod
     def generate_pdf(cls, receipt):
-        """Public method to generate PDF - called from views.py"""
         return cls._generate_pdf(receipt)
     
     @classmethod
@@ -1509,7 +1098,7 @@ class ReceiptService:
         user = receipt.trader.user
         trader_name = cls._get_trader_name(user)
         
-        html_content = receipt.html_template
+        html_content = getattr(receipt, 'html_template', None)
         if not html_content:
             html_content = cls._render_html_template(receipt)
         
@@ -1537,26 +1126,6 @@ class ReceiptService:
         }
     
     @classmethod
-    def get_receipt_html(cls, receipt):
-        if receipt.html_template:
-            return receipt.html_template
-        return cls._render_html_template(receipt)
-    
-    @classmethod
-    def get_receipt_by_number(cls, receipt_number, trader_id=None):
-        query = DigitalReceipt.objects.filter(receipt_number=receipt_number)
-        if trader_id:
-            query = query.filter(trader_id=trader_id)
-        try:
-            return query.first()
-        except DigitalReceipt.DoesNotExist:
-            return None
-    
-    # ============================================================
-    # NOTIFICATION METHODS
-    # ============================================================
-    
-    @classmethod
     def send_notifications_by_receipt(cls, receipt_id):
         try:
             receipt = DigitalReceipt.objects.select_related(
@@ -1566,121 +1135,174 @@ class ReceiptService:
             payment = receipt.payment
             trader = payment.trader
             receipt_number = receipt.receipt_number
+            amount = payment.amount
             
             print(f"[NOTIFICATIONS] Sending notifications for receipt: {receipt_number}")
             
-            if trader.user.email:
-                try:
-                    EmailService.send_payment_confirmation(payment, receipt)
-                    print(f"[NOTIFICATIONS] Email sent to {trader.user.email}")
-                except Exception as e:
-                    print(f"[NOTIFICATIONS] Email error: {e}")
+            subject = "Payment Successful ✅"
+            message = f'Your payment of {amount:,.0f} TZS has been completed successfully. Receipt: {receipt_number}'
             
-            if trader.user.phone_number:
-                try:
-                    message = f"DMS: Payment of {payment.amount:,.0f} TZS completed. Receipt: {receipt_number}"
-                    NotificationService.send_sms(
-                        trader.user.phone_number,
-                        message,
-                        recipient=trader.user
-                    )
-                    print(f"[NOTIFICATIONS] SMS sent to {trader.user.phone_number}")
-                except Exception as e:
-                    print(f"[NOTIFICATIONS] SMS error: {e}")
-            
-            InAppNotification.objects.create(
-                recipient_type='trader',
-                recipient_id=trader.id,
-                title='Payment Successful ✅',
-                message=f'Your payment of {payment.amount:,.0f} TZS has been completed successfully. Receipt: {receipt_number}',
+            TraderNotificationService.send_notification(
+                trader=trader,
+                subject=subject,
+                message=message,
                 notification_type='success',
-                action_url='/receipts'
+                action_url=f'/receipt/{receipt_number}'
             )
-            print(f"[NOTIFICATIONS] In-App notification sent")
+            
+            print(f"[NOTIFICATIONS] All notifications sent for receipt: {receipt_number}")
             
         except Exception as e:
             print(f"[NOTIFICATIONS] Error: {e}")
             traceback.print_exc()
+
+
+# ============================================
+# TRADER NOTIFICATION SERVICE
+# ============================================
+
+class TraderNotificationService:
+    """
+    Service for sending notifications to traders via ALL 3 channels:
+    SMS, Email, In-App
+    """
     
-    @classmethod
-    def send_notifications(cls, payment_id):
+    @staticmethod
+    def send_notification(trader, subject, message, notification_type='info', action_url=None):
+        if not trader:
+            return {'sms_sent': False, 'email_sent': False, 'in_app_sent': False}
+        
+        user = trader.user
+        sent_time = timezone.now()
+        result = {'sms_sent': False, 'email_sent': False, 'in_app_sent': False}
+        
+        if user.phone_number:
+            try:
+                sms_message = message[:160]
+                NotificationService.send_sms(user.phone_number, sms_message, recipient=user)
+                
+                NotificationLog.objects.create(
+                    recipient_type='trader',
+                    recipient_id=trader.id,
+                    recipient_phone=user.phone_number,
+                    channel='sms',
+                    subject=subject[:100],
+                    message=message,
+                    status='sent',
+                    sent_at=sent_time,
+                    notification_type=notification_type,
+                    action_url=action_url,
+                    is_read=True
+                )
+                result['sms_sent'] = True
+                print(f"[SMS] Sent to {user.phone_number}")
+            except Exception as e:
+                print(f"[SMS] Error: {e}")
+                NotificationLog.objects.create(
+                    recipient_type='trader',
+                    recipient_id=trader.id,
+                    recipient_phone=user.phone_number,
+                    channel='sms',
+                    subject=subject[:100],
+                    message=message,
+                    status='failed',
+                    error_message=str(e),
+                    notification_type=notification_type
+                )
+        
+        if user.email:
+            try:
+                payment = Payment.objects.filter(trader=trader).order_by('-id').first()
+                receipt = DigitalReceipt.objects.filter(trader=trader).order_by('-generated_at').first()
+                
+                if payment and receipt:
+                    EmailService.send_payment_confirmation(payment, receipt)
+                else:
+                    NotificationService.send_email(
+                        to_email=user.email,
+                        subject=f"DMS: {subject}",
+                        plain_message=f"""
+DMS Notification
+─────────────────
+
+{message}
+
+─────────────────
+DMS Team
+"""
+                    )
+                
+                NotificationLog.objects.create(
+                    recipient_type='trader',
+                    recipient_id=trader.id,
+                    recipient_email=user.email,
+                    channel='email',
+                    subject=subject,
+                    message=message,
+                    status='sent',
+                    sent_at=sent_time,
+                    notification_type=notification_type,
+                    action_url=action_url,
+                    is_read=True
+                )
+                result['email_sent'] = True
+                print(f"[EMAIL] Sent to {user.email}")
+            except Exception as e:
+                print(f"[EMAIL] Error: {e}")
+                NotificationLog.objects.create(
+                    recipient_type='trader',
+                    recipient_id=trader.id,
+                    recipient_email=user.email,
+                    channel='email',
+                    subject=subject,
+                    message=message,
+                    status='failed',
+                    error_message=str(e),
+                    notification_type=notification_type
+                )
+        
         try:
-            receipt = DigitalReceipt.objects.filter(payment_id=payment_id).first()
-            if receipt:
-                cls.send_notifications_by_receipt(receipt.id)
+            NotificationLog.objects.create(
+                recipient_type='trader',
+                recipient_id=trader.id,
+                channel='in_app',
+                subject=subject,
+                message=message,
+                status='sent',
+                sent_at=sent_time,
+                is_read=False,
+                notification_type=notification_type,
+                action_url=action_url
+            )
+            result['in_app_sent'] = True
+            print(f"[IN-APP] Sent to trader {trader.id}")
         except Exception as e:
-            print(f"[NOTIFICATIONS] Error: {e}")
-
-
-class PaymentScheduleService:
-    """Service for managing payment schedules"""
+            print(f"[IN-APP] Error: {e}")
+        
+        return result
     
     @staticmethod
-    def get_current_period_amount(trader):
-        """Get amount due for current payment period"""
-        try:
-            schedule = PaymentSchedule.objects.get(trader=trader, is_active=True)
-            return schedule.current_period_amount
-        except PaymentSchedule.DoesNotExist:
-            current_declaration = Declaration.objects.filter(
+    def send_bulk_notification(traders, subject, message, notification_type='info', action_url=None):
+        results = {
+            'total': len(traders),
+            'sms_sent': 0,
+            'email_sent': 0,
+            'in_app_sent': 0
+        }
+        
+        for trader in traders:
+            result = TraderNotificationService.send_notification(
                 trader=trader,
-                year=timezone.now().year,
-                month=timezone.now().month
-            ).first()
-            
-            if current_declaration:
-                schedule = DeclarationService.update_payment_schedule(current_declaration)
-                if schedule:
-                    return schedule.current_period_amount
-            
-            return Decimal('0')
-    
-    @staticmethod
-    def get_next_payment_date(trader):
-        """Get next payment due date"""
-        try:
-            schedule = PaymentSchedule.objects.get(trader=trader, is_active=True)
-            return schedule.next_payment_due
-        except PaymentSchedule.DoesNotExist:
-            return timezone.now().date() + timedelta(days=1)
-    
-    @staticmethod
-    def check_and_update_schedules():
-        """Check and update payment schedules daily"""
-        today = timezone.now().date()
+                subject=subject,
+                message=message,
+                notification_type=notification_type,
+                action_url=action_url
+            )
+            if result['sms_sent']:
+                results['sms_sent'] += 1
+            if result['email_sent']:
+                results['email_sent'] += 1
+            if result['in_app_sent']:
+                results['in_app_sent'] += 1
         
-        schedules = PaymentSchedule.objects.filter(
-            is_active=True,
-            next_payment_due__lte=today
-        )
-        
-        updated_count = 0
-        for schedule in schedules:
-            if schedule.payment_mode.code == 'daily':
-                schedule.next_payment_due = today + timedelta(days=1)
-                schedule.current_period_start = today
-                schedule.current_period_end = today + timedelta(days=1)
-            elif schedule.payment_mode.code == 'weekly':
-                schedule.next_payment_due = today + timedelta(days=7)
-                schedule.current_period_start = today
-                schedule.current_period_end = today + timedelta(days=7)
-            else:
-                next_month = today.replace(day=28) + timedelta(days=4)
-                schedule.next_payment_due = next_month.replace(day=1)
-                schedule.current_period_start = today
-                schedule.current_period_end = schedule.next_payment_due - timedelta(days=1)
-            
-            schedule.save()
-            updated_count += 1
-        
-        return updated_count
-
-
-# Amount to words helper function
-def amount_to_words(amount):
-    """Convert amount to words for receipt"""
-    try:
-        from num2words import num2words
-        return num2words(amount, lang='en').title() + " Shillings"
-    except ImportError:
-        return f"{amount:,.0f} TZS"
+        return results

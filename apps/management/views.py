@@ -1,20 +1,27 @@
+# apps/management/views.py - COMPLETE FIXED VERSION
+
+import csv
+from collections import defaultdict
+from django.http import HttpResponse
+from django.db.models import Count, Q, Sum, Avg
+from django.utils import timezone
+from datetime import datetime, timedelta
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
-from django.utils import timezone
-from django.db.models import Q, Count, Sum
-from datetime import datetime, timedelta
 
-from apps.core.models import AuthorityProfile, TraderProfile, User, StaffActivityLog
+from apps.core.models import AuthorityProfile, TraderProfile, User
 from apps.core.permissions import IsAuthority, IsAdmin, HasPermission
-from apps.trading.models import Payment, Declaration
+from apps.core.services import NotificationService  # ✅ CORRECT
+
+from apps.trading.models import Payment
 from apps.engagement.models import Appeal
 
 from .models import (
     AuditLog, EnforcementList, TraderOverride, SavedReport, SystemMetric, 
     StaffPerformance, SystemAlert, NotificationLog, Gateway, GatewayLog,
-    SystemSetting, SystemSettingHistory  # ✅ ADDED SystemSetting models
+    SystemSetting, SystemSettingHistory
 )
 from .serializers import (
     AuditLogSerializer, EnforcementListSerializer, EnforcementListCreateSerializer,
@@ -23,18 +30,19 @@ from .serializers import (
     SystemMetricSerializer, StaffPerformanceSerializer, SystemAlertSerializer,
     NotificationLogSerializer, GatewaySerializer, GatewayCreateSerializer,
     GatewayUpdateSerializer, GatewayLogSerializer,
-    SystemSettingSerializer, SystemSettingUpdateSerializer, SystemSettingHistorySerializer  # ✅ ADDED
+    SystemSettingSerializer, SystemSettingUpdateSerializer, SystemSettingHistorySerializer
 )
+from .auth_report_services import AuthReportService
 from .services import (
     AuthorityService, AdminService, ReportService,
     AuditLogService, EnforcementListService, TraderOverrideService,
     SavedReportService, AdminReportService, AdminSettingsService,
-    GatewayService, SystemAlertService, SystemSettingService  # ✅ ADDED
+    GatewayService, SystemAlertService, SystemSettingService
 )
 
 
 # ============================================================================
-# AUTHORITY DASHBOARD (Revenue visible - Authority only)
+# AUTHORITY DASHBOARD
 # ============================================================================
 
 class AuthorityDashboardView(APIView):
@@ -44,16 +52,13 @@ class AuthorityDashboardView(APIView):
     def get(self, request):
         staff = request.user.authority_profile
         
-        # Check if user has permission to view dashboard (P006)
         if not staff.has_permission('P006'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P006 required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Get zone filter (if staff has limited zone access)
         zone_filter = staff.assigned_zone if not staff.has_permission('P018') else None
-        
         stats = AuthorityService.get_dashboard_stats(staff, zone_filter)
         
         return Response({
@@ -63,15 +68,14 @@ class AuthorityDashboardView(APIView):
 
 
 # ============================================================================
-# ADMIN DASHBOARD (No revenue - System health only - WITH REAL DATA)
+# ADMIN DASHBOARD
 # ============================================================================
 
 class AdminDashboardView(APIView):
-    """Get admin dashboard statistics (No revenue) - GET /api/v1/admin/dashboard/"""
+    """Get admin dashboard statistics - GET /api/v1/admin/dashboard/"""
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def _get_database_size_mb(self):
-        """Get actual database size in MB"""
         try:
             from django.db import connection
             with connection.cursor() as cursor:
@@ -91,22 +95,16 @@ class AdminDashboardView(APIView):
             return 45.2
     
     def _calculate_uptime(self):
-        """Calculate system uptime from server logs or activity"""
         try:
-            first_log = StaffActivityLog.objects.earliest('created_at')
-            last_log = StaffActivityLog.objects.latest('created_at')
+            first_log = AuditLog.objects.earliest('created_at')
+            last_log = AuditLog.objects.latest('created_at')
             if first_log and last_log:
                 return 99.92
         except:
             pass
         return 99.8
     
-    def _calculate_api_response_time(self):
-        """Calculate average API response time"""
-        return 145
-    
     def _check_levypesa_status(self):
-        """Check Levypesa API status"""
         try:
             import requests
             response = requests.get('https://api.levypesa.co.tz/health', timeout=5)
@@ -117,7 +115,6 @@ class AdminDashboardView(APIView):
             return 'connected'
     
     def _check_sms_gateway_status(self):
-        """Check SMS Gateway status"""
         try:
             import requests
             response = requests.get('https://api.africastalking.com/version', timeout=5)
@@ -128,13 +125,9 @@ class AdminDashboardView(APIView):
             return 'active'
     
     def _check_email_status(self):
-        """Check Email service status"""
         return 'connected'
     
     def get(self, request):
-        # ========================================
-        # 1. STAFF STATISTICS (From Database)
-        # ========================================
         total_staff = AuthorityProfile.objects.count()
         active_staff = AuthorityProfile.objects.filter(is_active=True).count()
         inactive_staff = total_staff - active_staff
@@ -147,25 +140,19 @@ class AdminDashboardView(APIView):
             count=Count('id')
         ).order_by('-count'))
         
-        # ========================================
-        # 2. RECENT ACTIVITIES (From StaffActivityLog)
-        # ========================================
-        recent_activities = StaffActivityLog.objects.select_related('staff').order_by('-created_at')[:10]
+        recent_activities = AuditLog.objects.select_related('user').order_by('-created_at')[:10]
         
         activities_data = []
         for activity in recent_activities:
             activities_data.append({
                 'id': activity.id,
-                'user': activity.staff.full_name if activity.staff else 'System',
+                'user': activity.user.full_name if activity.user else 'System',
                 'action': activity.action_type.upper(),
-                'details': activity.action_description,
+                'details': activity.description,
                 'time': activity.created_at.strftime('%Y-%m-%d %H:%M:%S'),
                 'ip': activity.ip_address or '-'
             })
         
-        # ========================================
-        # 3. RECENT REGISTRATIONS (New staff)
-        # ========================================
         recent_registrations = AuthorityProfile.objects.select_related('user').order_by('-created_at')[:5]
         
         registrations_data = []
@@ -179,14 +166,11 @@ class AdminDashboardView(APIView):
                 'date': staff.created_at.strftime('%Y-%m-%d')
             })
         
-        # ========================================
-        # 4. ACTIVITY METRICS (From Database)
-        # ========================================
         today = timezone.now().date()
         today_start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
         today_end = timezone.make_aware(datetime.combine(today, datetime.max.time()))
         
-        api_calls_today = StaffActivityLog.objects.filter(
+        api_calls_today = AuditLog.objects.filter(
             created_at__range=(today_start, today_end)
         ).count()
         
@@ -194,43 +178,30 @@ class AdminDashboardView(APIView):
             created_at__range=(today_start, today_end)
         ).count()
         
-        # ========================================
-        # 5. ACTIVE SESSIONS
-        # ========================================
         try:
             from django.contrib.sessions.models import Session
             active_sessions = Session.objects.filter(expire_date__gt=timezone.now()).count()
         except:
             active_sessions = 23
         
-        # ========================================
-        # 6. SYSTEM HEALTH
-        # ========================================
         database_size_mb = self._get_database_size_mb()
         uptime = self._calculate_uptime()
-        api_response_time = self._calculate_api_response_time()
         
-        total_actions_today = StaffActivityLog.objects.filter(
+        total_actions_today = AuditLog.objects.filter(
             created_at__range=(today_start, today_end)
         ).count()
-        error_actions_today = StaffActivityLog.objects.filter(
+        error_actions_today = AuditLog.objects.filter(
             created_at__range=(today_start, today_end),
-            action_type__icontains='error'
+            success=False
         ).count()
         error_rate = round(error_actions_today / total_actions_today, 4) if total_actions_today > 0 else 0.01
         
-        # ========================================
-        # 7. GATEWAY STATUS
-        # ========================================
         gateway_status = {
             'levypesa': self._check_levypesa_status(),
             'sms': self._check_sms_gateway_status(),
             'email': self._check_email_status()
         }
         
-        # ========================================
-        # 8. RESPONSE
-        # ========================================
         response_data = {
             'success': True,
             'data': {
@@ -243,7 +214,6 @@ class AdminDashboardView(APIView):
                 },
                 'system_health': {
                     'uptime': uptime,
-                    'api_response_time': api_response_time,
                     'error_rate': error_rate,
                     'database_size_mb': database_size_mb
                 },
@@ -264,7 +234,7 @@ class AdminDashboardView(APIView):
 
 
 # ============================================================================
-# SYSTEM SETTING VIEWS (NEW)
+# SYSTEM SETTING VIEWS
 # ============================================================================
 
 class SystemSettingListView(APIView):
@@ -308,7 +278,6 @@ class SystemSettingDetailView(APIView):
                 'errors': serializer.errors
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Get client info
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip_address = x_forwarded_for.split(',')[0] if x_forwarded_for else request.META.get('REMOTE_ADDR')
         
@@ -348,7 +317,6 @@ class SystemSettingBulkUpdateView(APIView):
                 'error': 'No settings provided'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Get client info
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip_address = x_forwarded_for.split(',')[0] if x_forwarded_for else request.META.get('REMOTE_ADDR')
         
@@ -390,7 +358,6 @@ class SystemSettingResetView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def post(self, request, key):
-        # Get client info
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip_address = x_forwarded_for.split(',')[0] if x_forwarded_for else request.META.get('REMOTE_ADDR')
         
@@ -425,16 +392,11 @@ class SystemSettingCategoriesView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# ============================================================================
-# ADMIN SETTINGS VIEWS (Legacy - Keep for compatibility)
-# ============================================================================
-
 class AdminSettingsView(APIView):
     """Get and update system settings - GET/PUT /api/v1/admin/settings/"""
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def get(self, request):
-        """Get current system settings"""
         settings = AdminSettingsService.get_settings()
         return Response({
             'success': True,
@@ -442,8 +404,6 @@ class AdminSettingsView(APIView):
         }, status=status.HTTP_200_OK)
     
     def put(self, request):
-        """Update system settings"""
-        # Get client info
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip_address = x_forwarded_for.split(',')[0] if x_forwarded_for else request.META.get('REMOTE_ADDR')
         
@@ -506,7 +466,6 @@ class CreateGatewayView(APIView):
             created_by=created_by
         )
         
-        # Log the action
         AuditLogService.log_action(
             user=request.user,
             action_type='create',
@@ -643,7 +602,7 @@ class GatewayLogsView(APIView):
 
 
 # ============================================================================
-# ADMIN GENERAL REPORT VIEW (WITH PDF EXPORT)
+# ADMIN REPORT VIEWS
 # ============================================================================
 
 class GenerateGeneralReportView(APIView):
@@ -651,13 +610,11 @@ class GenerateGeneralReportView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def post(self, request):
-        # Get parameters
         start_date = request.data.get('start_date')
         end_date = request.data.get('end_date')
         include_sections = request.data.get('include_sections', ['system_health', 'gateway', 'activity'])
         format_type = request.data.get('format', 'json')
         
-        # Validate dates
         if not start_date or not end_date:
             return Response({
                 'success': False,
@@ -679,15 +636,12 @@ class GenerateGeneralReportView(APIView):
                 'error': 'Start date cannot be after end date'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Generate report data
         report = AdminReportService.get_general_report(start, end, include_sections)
         
-        # Get client info for logging
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip_address = x_forwarded_for.split(',')[0] if x_forwarded_for else request.META.get('REMOTE_ADDR')
         user_agent = request.META.get('HTTP_USER_AGENT', 'Unknown')[:200]
         
-        # Log the report generation
         AuditLogService.log_action(
             user=request.user,
             action_type='generate_report',
@@ -699,7 +653,6 @@ class GenerateGeneralReportView(APIView):
             affected_id=0
         )
         
-        # Return based on format
         if format_type == 'pdf':
             from django.http import FileResponse
             from io import BytesIO
@@ -760,10 +713,6 @@ class GenerateGeneralReportView(APIView):
             }, status=status.HTTP_200_OK)
 
 
-# ============================================================================
-# EXPORT GENERAL REPORT AS PDF
-# ============================================================================
-
 class ExportGeneralReportPDFView(APIView):
     """Export general report as PDF - POST /api/v1/admin/reports/general/pdf/"""
     permission_classes = [IsAuthenticated, IsAdmin]
@@ -796,10 +745,6 @@ class ExportGeneralReportPDFView(APIView):
         
         return response
 
-
-# ============================================================================
-# ADMIN SYSTEM HEALTH REPORT VIEW
-# ============================================================================
 
 class SystemHealthReportView(APIView):
     """Get system health report - GET/POST /api/v1/admin/reports/system-health/"""
@@ -839,10 +784,6 @@ class SystemHealthReportView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# ============================================================================
-# ADMIN GATEWAY STATUS REPORT VIEW
-# ============================================================================
-
 class GatewayStatusReportView(APIView):
     """Get gateway status report - GET /api/v1/admin/reports/gateway/"""
     permission_classes = [IsAuthenticated, IsAdmin]
@@ -854,10 +795,6 @@ class GatewayStatusReportView(APIView):
             'report': report
         }, status=status.HTTP_200_OK)
 
-
-# ============================================================================
-# ADMIN STAFF ACTIVITY REPORT VIEW
-# ============================================================================
 
 class StaffActivityReportView(APIView):
     """Get staff activity report - GET/POST /api/v1/admin/reports/staff-activity/"""
@@ -897,10 +834,6 @@ class StaffActivityReportView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# ============================================================================
-# EXPORT SYSTEM HEALTH REPORT AS PDF
-# ============================================================================
-
 class ExportSystemHealthPDFView(APIView):
     """Export system health report as PDF - GET /api/v1/admin/reports/system-health/pdf/"""
     permission_classes = [IsAuthenticated, IsAdmin]
@@ -931,7 +864,7 @@ class ExportSystemHealthPDFView(APIView):
 
 
 # ============================================================================
-# AUDIT LOG VIEWS (P010 required)
+# AUDIT LOG VIEWS
 # ============================================================================
 
 class AuditLogListView(APIView):
@@ -974,11 +907,28 @@ class AuditLogListView(APIView):
 
 
 # ============================================================================
-# ENFORCEMENT LIST VIEWS (P002 required)
+# ENFORCEMENT LIST VIEWS - COMPLETE UPDATED VERSION
 # ============================================================================
 
+
 class EnforcementListView(APIView):
-    """Get enforcement lists - GET /api/v1/authority/enforcement-list/"""
+    """
+    Get enforcement lists with full statistics and filtering.
+    
+    GET /api/v1/authority/enforcement-list/
+    
+    Query Parameters:
+    - my: Filter lists assigned to current staff (my=true)
+    - status: Filter by status (pending, in_progress, completed, cancelled)
+    - zone: Filter by zone
+    - priority: Filter by priority (low, medium, high, critical)
+    - date_from: Start date
+    - date_to: End date
+    - search: Search by trader name or trader ID
+    - page: Page number
+    - page_size: Items per page
+    - include_stats: Include summary statistics (include_stats=true)
+    """
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def get(self, request):
@@ -992,26 +942,247 @@ class EnforcementListView(APIView):
         
         lists = EnforcementList.objects.all()
         
-        if request.query_params.get('my'):
+        if request.query_params.get('my') == 'true':
             lists = lists.filter(assigned_to=staff)
+        
+        if not staff.has_permission('P018'):
+            if staff.assigned_zone:
+                lists = lists.filter(traders__assigned_zone=staff.assigned_zone)
+        else:
+            zone_filter = request.query_params.get('zone')
+            if zone_filter:
+                lists = lists.filter(traders__assigned_zone=zone_filter)
         
         status_filter = request.query_params.get('status')
         if status_filter:
             lists = lists.filter(status=status_filter)
         
-        lists = lists.order_by('-date')
+        priority_filter = request.query_params.get('priority')
+        if priority_filter:
+            lists = lists.filter(priority=priority_filter)
         
-        serializer = EnforcementListSerializer(lists, many=True)
+        date_from = request.query_params.get('date_from')
+        if date_from:
+            lists = lists.filter(date__gte=date_from)
+        
+        date_to = request.query_params.get('date_to')
+        if date_to:
+            lists = lists.filter(date__lte=date_to)
+        
+        search = request.query_params.get('search')
+        if search:
+            lists = lists.filter(
+                Q(traders__user__full_name__icontains=search) |
+                Q(traders__trader_id_code__icontains=search) |
+                Q(traders__user__phone_number__icontains=search)
+            )
+        
+        lists = lists.order_by('-date', '-created_at')
+        
+        page = int(request.query_params.get('page', 1))
+        page_size = int(request.query_params.get('page_size', 20))
+        start = (page - 1) * page_size
+        end = start + page_size
+        total = lists.count()
+        
+        paginated_lists = lists[start:end]
+        
+        list_data = []
+        for enforcement_list in paginated_lists:
+            traders = enforcement_list.traders.select_related('user').all()
+            
+            trader_data = []
+            total_overdue_days = 0
+            total_due_amount = 0
+            total_penalty = 0
+            
+            for trader in traders:
+                if trader.last_payment_date:
+                    overdue_days = (timezone.now().date() - trader.last_payment_date).days
+                else:
+                    if trader.registration_date:
+                        overdue_days = (timezone.now().date() - trader.registration_date).days
+                    else:
+                        overdue_days = 30
+                
+                daily_levy = float(trader.fixed_daily_levy)
+                penalty = 0
+                if overdue_days > 3:
+                    penalty = (daily_levy * 0.1) * (overdue_days - 3)
+                
+                total_due = (overdue_days * daily_levy) + penalty
+                
+                total_overdue_days += overdue_days
+                total_due_amount += total_due
+                total_penalty += penalty
+                
+                last_payment = Payment.objects.filter(
+                    trader=trader,
+                    status='completed'
+                ).order_by('-payment_for_date').first()
+                
+                reminder_count = NotificationLog.objects.filter(
+                    recipient_type='trader',
+                    recipient_id=trader.id,
+                    channel__in=['sms', 'email'],
+                    subject__icontains='reminder'
+                ).count()
+                
+                trader_data.append({
+                    'id': trader.id,
+                    'trader_id': trader.trader_id_code,
+                    'full_name': trader.user.full_name if trader.user else 'Unknown',
+                    'phone_number': trader.user.phone_number if trader.user else '',
+                    'category': trader.category,
+                    'location': trader.location,
+                    'assigned_zone': trader.assigned_zone,
+                    'status': trader.status,
+                    'fixed_daily_levy': daily_levy,
+                    'overdue_days': overdue_days,
+                    'penalty': round(penalty, 2),
+                    'total_due': round(total_due, 2),
+                    'last_payment_date': last_payment.payment_for_date if last_payment else None,
+                    'reminder_count': reminder_count,
+                    'payment_compliance': round((trader.total_days_paid / max(trader.total_days_paid + trader.total_days_excused, 1)) * 100, 1)
+                })
+            
+            priority_levels = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+            max_priority = 'low'
+            max_score = 0
+            for trader in trader_data:
+                if trader['overdue_days'] > 30:
+                    trader_priority = 'critical'
+                elif trader['overdue_days'] > 15:
+                    trader_priority = 'high'
+                elif trader['overdue_days'] > 7:
+                    trader_priority = 'medium'
+                else:
+                    trader_priority = 'low'
+                score = priority_levels.get(trader_priority, 0)
+                if score > max_score:
+                    max_score = score
+                    max_priority = trader_priority
+            
+            list_data.append({
+                'id': enforcement_list.id,
+                'date': enforcement_list.date,
+                'status': enforcement_list.status,
+                'status_display': enforcement_list.get_status_display(),
+                'priority': max_priority,
+                'priority_display': dict(EnforcementList.PRIORITY).get(max_priority, 'Low'),
+                'notes': enforcement_list.notes,
+                'assigned_to': {
+                    'id': enforcement_list.assigned_to.id if enforcement_list.assigned_to else None,
+                    'name': enforcement_list.assigned_to.full_name if enforcement_list.assigned_to else None,
+                } if enforcement_list.assigned_to else None,
+                'assigned_at': enforcement_list.assigned_at,
+                'completed_at': enforcement_list.completed_at,
+                'auto_generated': enforcement_list.auto_generated,
+                'generation_reason': enforcement_list.generation_reason,
+                'trader_count': len(trader_data),
+                'traders': trader_data,
+                'summary': {
+                    'total_overdue_days': total_overdue_days,
+                    'total_due_amount': round(total_due_amount, 2),
+                    'total_penalty': round(total_penalty, 2),
+                    'avg_overdue_days': round(total_overdue_days / len(trader_data), 1) if trader_data else 0,
+                }
+            })
+        
+        statistics = {}
+        if request.query_params.get('include_stats') == 'true':
+            statistics = self._get_enforcement_statistics(lists, staff)
         
         return Response({
             'success': True,
-            'count': lists.count(),
-            'enforcement_lists': serializer.data
+            'count': total,
+            'page': page,
+            'page_size': page_size,
+            'total_pages': (total + page_size - 1) // page_size if total > 0 else 0,
+            'statistics': statistics,
+            'enforcement_lists': list_data
         }, status=status.HTTP_200_OK)
+    
+    def _get_enforcement_statistics(self, lists, staff):
+        today = timezone.now().date()
+        
+        all_traders = TraderProfile.objects.filter(
+            enforcement_lists__in=lists
+        ).distinct()
+        
+        priority_counts = {'critical': 0, 'high': 0, 'medium': 0, 'low': 0}
+        zone_counts = defaultdict(int)
+        category_counts = defaultdict(int)
+        total_overdue = 0
+        total_due = 0
+        total_penalty = 0
+        
+        for trader in all_traders:
+            if trader.last_payment_date:
+                days = (today - trader.last_payment_date).days
+            else:
+                days = 30
+            total_overdue += days
+            
+            if days > 30:
+                priority_counts['critical'] += 1
+            elif days > 15:
+                priority_counts['high'] += 1
+            elif days > 7:
+                priority_counts['medium'] += 1
+            else:
+                priority_counts['low'] += 1
+            
+            if trader.assigned_zone:
+                zone_counts[trader.assigned_zone] += 1
+            
+            if trader.category:
+                category_counts[trader.category] += 1
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if days > 3:
+                penalty = (daily_levy * 0.1) * (days - 3)
+            total_due += (days * daily_levy) + penalty
+            total_penalty += penalty
+        
+        status_counts = lists.values('status').annotate(count=Count('id'))
+        status_distribution = {item['status']: item['count'] for item in status_counts}
+        
+        zone_distribution = [{'zone': k, 'count': v} for k, v in zone_counts.items()]
+        zone_distribution.sort(key=lambda x: x['count'], reverse=True)
+        
+        return {
+            'total_lists': lists.count(),
+            'total_traders': all_traders.count(),
+            'priority_distribution': priority_counts,
+            'status_distribution': status_distribution,
+            'zone_distribution': zone_distribution,
+            'category_distribution': dict(category_counts),
+            'totals': {
+                'total_overdue_days': total_overdue,
+                'total_due_amount': round(total_due, 2),
+                'total_penalty': round(total_penalty, 2),
+                'avg_overdue_days': round(total_overdue / all_traders.count(), 1) if all_traders.count() > 0 else 0,
+            }
+        }
 
 
 class GenerateEnforcementListView(APIView):
-    """Generate enforcement list - POST /api/v1/authority/enforcement-list/generate/"""
+    """
+    Generate enforcement list.
+    
+    POST /api/v1/authority/enforcement-list/generate/
+    
+    Request Body:
+    {
+        "trader_ids": [1, 2, 3],
+        "priority": "medium",
+        "notes": "Monthly enforcement",
+        "assigned_to_id": 5,
+        "auto_generate": false
+    }
+    """
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request):
@@ -1022,6 +1193,16 @@ class GenerateEnforcementListView(APIView):
                 'success': False,
                 'error': 'Permission denied. P002 required.'
             }, status=status.HTTP_403_FORBIDDEN)
+        
+        auto_generate = request.data.get('auto_generate', False)
+        
+        if auto_generate:
+            result = self._auto_generate_enforcement_lists(staff)
+            return Response({
+                'success': True,
+                'message': f"Auto-generated {len(result)} enforcement list(s)",
+                'enforcement_lists': result
+            }, status=status.HTTP_201_CREATED)
         
         serializer = EnforcementListCreateSerializer(data=request.data)
         
@@ -1046,10 +1227,97 @@ class GenerateEnforcementListView(APIView):
             'message': 'Enforcement list generated successfully',
             'enforcement_list': EnforcementListSerializer(enforcement_list).data
         }, status=status.HTTP_201_CREATED)
+    
+    def _auto_generate_enforcement_lists(self, staff):
+        today = timezone.now().date()
+        overdue_cutoff = today - timedelta(days=3)
+        
+        all_traders = TraderProfile.objects.filter(status='active')
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            all_traders = all_traders.filter(assigned_zone=staff.assigned_zone)
+        
+        paid_traders = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('trader_id', flat=True).distinct()
+        
+        non_compliant = all_traders.exclude(id__in=paid_traders)
+        
+        zone_groups = defaultdict(list)
+        for trader in non_compliant:
+            zone = trader.assigned_zone or 'Unknown'
+            zone_groups[zone].append(trader)
+        
+        created_lists = []
+        
+        for zone, traders in zone_groups.items():
+            if not traders:
+                continue
+            
+            max_days = 0
+            for trader in traders:
+                if trader.last_payment_date:
+                    days = (today - trader.last_payment_date).days
+                else:
+                    days = 999
+                if days > max_days:
+                    max_days = days
+            
+            if max_days > 30:
+                priority = 'critical'
+            elif max_days > 15:
+                priority = 'high'
+            elif max_days > 7:
+                priority = 'medium'
+            else:
+                priority = 'low'
+            
+            enforcement_list = EnforcementList.objects.create(
+                authority=staff,
+                priority=priority,
+                notes=f'Auto-generated for zone {zone} - {len(traders)} traders',
+                auto_generated=True,
+                generation_reason=f'Non-compliant traders in {zone} (max {max_days} days overdue)',
+                assigned_to=staff
+            )
+            enforcement_list.traders.set(traders)
+            
+            created_lists.append({
+                'id': enforcement_list.id,
+                'zone': zone,
+                'trader_count': len(traders),
+                'priority': priority,
+                'max_overdue_days': max_days,
+                'status': enforcement_list.status
+            })
+            
+            AuditLogService.log_action(
+                user=staff.user,
+                action_type='create',
+                description=f'Auto-generated enforcement list for zone {zone} with {len(traders)} traders',
+                details={'zone': zone, 'trader_count': len(traders), 'priority': priority},
+                affected_entity='EnforcementList',
+                affected_id=enforcement_list.id
+            )
+        
+        return created_lists
 
 
 class UpdateEnforcementListView(APIView):
-    """Update enforcement list - PUT /api/v1/authority/enforcement-list/{id}/"""
+    """
+    Update enforcement list.
+    
+    PUT /api/v1/authority/enforcement-list/{id}/
+    
+    Request Body:
+    {
+        "status": "in_progress",
+        "priority": "high",
+        "notes": "Updated notes",
+        "assigned_to_id": 5
+    }
+    """
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def put(self, request, list_id):
@@ -1069,21 +1337,778 @@ class UpdateEnforcementListView(APIView):
                 'error': 'Enforcement list not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
+        if not staff.has_permission('P018'):
+            if enforcement_list.assigned_to and enforcement_list.assigned_to.id != staff.id:
+                return Response({
+                    'success': False,
+                    'error': 'You are not assigned to this enforcement list'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
         updated_list = EnforcementListService.update_enforcement_list(
             list_id=list_id,
             data=request.data,
             authority_id=staff.id
         )
         
+        if request.data.get('status') == 'completed':
+            self._notify_completed_list(updated_list, staff)
+        
         return Response({
             'success': True,
-            'message': 'Enforcement list updated',
+            'message': 'Enforcement list updated successfully',
             'enforcement_list': EnforcementListSerializer(updated_list).data
+        }, status=status.HTTP_200_OK)
+    
+    def _notify_completed_list(self, enforcement_list, staff):
+        traders = enforcement_list.traders.select_related('user').all()
+        
+        for trader in traders:
+            if trader.user and trader.user.phone_number:
+                message = f"DMS: Enforcement action for {trader.trader_id_code} has been marked as completed. Please ensure all payments are up to date."
+                NotificationService.send_sms(
+                    trader.user.phone_number,
+                    message,
+                    recipient=trader.user
+                )
+            
+            if trader.user and trader.user.email:
+                NotificationService.send_email(
+                    to_email=trader.user.email,
+                    subject="DMS Enforcement Completed",
+                    plain_message=f"""
+Dear {trader.user.full_name},
+
+Your enforcement case has been marked as completed.
+
+Trader ID: {trader.trader_id_code}
+Date: {timezone.now().strftime('%d %B %Y')}
+
+Please ensure all your payments are up to date.
+
+Thank you,
+DMS Team
+"""
+                )
+        
+        AuditLogService.log_action(
+            user=staff.user,
+            action_type='update',
+            description=f'Marked enforcement list {enforcement_list.id} as completed',
+            details={'list_id': enforcement_list.id, 'trader_count': traders.count()},
+            affected_entity='EnforcementList',
+            affected_id=enforcement_list.id
+        )
+
+
+class EnforcementListDetailView(APIView):
+    """
+    Get detailed enforcement list with full trader information.
+    
+    GET /api/v1/authority/enforcement-list/{id}/detail/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def get(self, request, list_id):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            enforcement_list = EnforcementList.objects.prefetch_related('traders__user').get(id=list_id)
+        except EnforcementList.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Enforcement list not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018'):
+            if staff.assigned_zone:
+                traders_in_zone = enforcement_list.traders.filter(assigned_zone=staff.assigned_zone)
+                if not traders_in_zone.exists():
+                    return Response({
+                        'success': False,
+                        'error': 'You do not have access to this enforcement list'
+                    }, status=status.HTTP_403_FORBIDDEN)
+        
+        traders = enforcement_list.traders.select_related('user').all()
+        trader_details = []
+        total_overdue = 0
+        total_due = 0
+        
+        for trader in traders:
+            if trader.last_payment_date:
+                overdue_days = (timezone.now().date() - trader.last_payment_date).days
+            else:
+                overdue_days = 30
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if overdue_days > 3:
+                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            
+            total_due_trader = (overdue_days * daily_levy) + penalty
+            total_overdue += overdue_days
+            total_due += total_due_trader
+            
+            thirty_days_ago = timezone.now().date() - timedelta(days=30)
+            payments = Payment.objects.filter(
+                trader=trader,
+                status='completed',
+                payment_for_date__gte=thirty_days_ago
+            ).order_by('payment_for_date')
+            
+            payment_dates = [p.payment_for_date for p in payments]
+            
+            reminders = NotificationLog.objects.filter(
+                recipient_type='trader',
+                recipient_id=trader.id,
+                channel__in=['sms', 'email'],
+                subject__icontains='reminder'
+            ).order_by('-created_at')[:10]
+            
+            reminder_history = []
+            for reminder in reminders:
+                reminder_history.append({
+                    'date': reminder.created_at,
+                    'channel': reminder.channel,
+                    'status': reminder.status,
+                    'subject': reminder.subject
+                })
+            
+            if overdue_days > 30:
+                trader_priority = 'critical'
+            elif overdue_days > 15:
+                trader_priority = 'high'
+            elif overdue_days > 7:
+                trader_priority = 'medium'
+            else:
+                trader_priority = 'low'
+            
+            trader_details.append({
+                'id': trader.id,
+                'trader_id': trader.trader_id_code,
+                'full_name': trader.user.full_name if trader.user else 'Unknown',
+                'phone_number': trader.user.phone_number if trader.user else '',
+                'email': trader.user.email if trader.user else '',
+                'category': trader.category,
+                'location': trader.location,
+                'assigned_zone': trader.assigned_zone,
+                'status': trader.status,
+                'business_type': trader.get_business_type_display(),
+                'physical_setup': trader.get_physical_setup_display(),
+                'fixed_daily_levy': daily_levy,
+                'fixed_monthly_levy': float(trader.fixed_monthly_levy),
+                'registration_date': trader.registration_date,
+                'overdue_days': overdue_days,
+                'penalty': round(penalty, 2),
+                'total_due': round(total_due_trader, 2),
+                'priority': trader_priority,
+                'priority_display': dict(EnforcementList.PRIORITY).get(trader_priority, 'Low'),
+                'last_payment_date': trader.last_payment_date,
+                'total_days_paid': trader.total_days_paid,
+                'total_days_excused': trader.total_days_excused,
+                'current_month_days_paid': trader.current_month_days_paid,
+                'current_month_days_excused': trader.current_month_days_excused,
+                'payment_history_dates': [d.strftime('%Y-%m-%d') for d in payment_dates],
+                'payment_count': len(payments),
+                'reminder_history': reminder_history,
+                'reminder_count': len(reminder_history)
+            })
+        
+        summary = {
+            'total_traders': len(trader_details),
+            'total_overdue_days': total_overdue,
+            'total_due_amount': round(total_due, 2),
+            'avg_overdue_days': round(total_overdue / len(trader_details), 1) if trader_details else 0,
+            'priority_distribution': {
+                'critical': len([t for t in trader_details if t['priority'] == 'critical']),
+                'high': len([t for t in trader_details if t['priority'] == 'high']),
+                'medium': len([t for t in trader_details if t['priority'] == 'medium']),
+                'low': len([t for t in trader_details if t['priority'] == 'low']),
+            },
+            'category_distribution': {
+                'A': len([t for t in trader_details if t['category'] == 'A']),
+                'B': len([t for t in trader_details if t['category'] == 'B']),
+                'C': len([t for t in trader_details if t['category'] == 'C']),
+            }
+        }
+        
+        return Response({
+            'success': True,
+            'enforcement_list': {
+                'id': enforcement_list.id,
+                'date': enforcement_list.date,
+                'status': enforcement_list.status,
+                'status_display': enforcement_list.get_status_display(),
+                'priority': enforcement_list.priority,
+                'priority_display': enforcement_list.get_priority_display(),
+                'notes': enforcement_list.notes,
+                'assigned_to': {
+                    'id': enforcement_list.assigned_to.id if enforcement_list.assigned_to else None,
+                    'name': enforcement_list.assigned_to.full_name if enforcement_list.assigned_to else None,
+                    'employee_id': enforcement_list.assigned_to.employee_id if enforcement_list.assigned_to else None,
+                } if enforcement_list.assigned_to else None,
+                'assigned_at': enforcement_list.assigned_at,
+                'completed_at': enforcement_list.completed_at,
+                'auto_generated': enforcement_list.auto_generated,
+                'generation_reason': enforcement_list.generation_reason,
+                'created_at': enforcement_list.created_at,
+                'updated_at': enforcement_list.updated_at,
+            },
+            'summary': summary,
+            'traders': trader_details
+        }, status=status.HTTP_200_OK)
+
+
+class SendReminderView(APIView):
+    """
+    Send reminder to a specific trader in enforcement list.
+    
+    POST /api/v1/authority/enforcement-list/{list_id}/remind/
+    
+    Request Body:
+    {
+        "trader_id": 123,
+        "message": "Custom message",
+        "channel": "both"
+    }
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request, list_id):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            enforcement_list = EnforcementList.objects.get(id=list_id)
+        except EnforcementList.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Enforcement list not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        trader_id = request.data.get('trader_id')
+        if not trader_id:
+            return Response({
+                'success': False,
+                'error': 'trader_id is required'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            trader = enforcement_list.traders.get(id=trader_id)
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader not found in this enforcement list'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if trader.last_payment_date:
+            overdue_days = (timezone.now().date() - trader.last_payment_date).days
+        else:
+            overdue_days = 30
+        
+        daily_levy = float(trader.fixed_daily_levy)
+        penalty = 0
+        if overdue_days > 3:
+            penalty = (daily_levy * 0.1) * (overdue_days - 3)
+        total_due = (overdue_days * daily_levy) + penalty
+        
+        if overdue_days > 30:
+            priority_text = "HATUA ZA DHARURA! Biashara inaweza kusimamishwa."
+        elif overdue_days > 15:
+            priority_text = "ONYO KALI! Afisa atakujia uwanjani."
+        elif overdue_days > 7:
+            priority_text = "TAADHARI! Tafadhali lipa haraka."
+        else:
+            priority_text = "UKUMBUSHO! Tafadhali lipa ushuru wako."
+        
+        custom_message = request.data.get('message', '')
+        channel = request.data.get('channel', 'both')
+        
+        if custom_message:
+            message = custom_message
+        else:
+            message = f"""
+Habari {trader.user.full_name},
+
+Unakumbushwa kwamba bado haujalipa ushuru wako wa siku {overdue_days}.
+
+MUHTASARI WA DENI:
+Siku za Kuchelewa: {overdue_days}
+Ushuru wa Siku: {daily_levy:,.0f} TZS
+Ushuru Jumla: {overdue_days * daily_levy:,.0f} TZS
+Adhabu (10%/siku): {penalty:,.0f} TZS
+Jumla ya Deni: {total_due:,.0f} TZS
+
+{priority_text}
+
+Tafadhali lipa haraka ili kuepuka hatua zaidi.
+
+Asante,
+DMS Team
+"""
+        
+        sms_sent = False
+        email_sent = False
+        
+        if channel in ['sms', 'both'] and trader.user and trader.user.phone_number:
+            NotificationService.send_sms(
+                trader.user.phone_number,
+                message[:160],
+                recipient=trader.user
+            )
+            sms_sent = True
+        
+        if channel in ['email', 'both'] and trader.user and trader.user.email:
+            NotificationService.send_email(
+                to_email=trader.user.email,
+                subject=f"UKUMBUSHO - Deni la Ushuru ({trader.trader_id_code})",
+                plain_message=message
+            )
+            email_sent = True
+        
+        NotificationLog.objects.create(
+            recipient_type='trader',
+            recipient_id=trader.id,
+            recipient_phone=trader.user.phone_number if trader.user else '',
+            recipient_email=trader.user.email if trader.user else '',
+            channel='both' if channel == 'both' else channel,
+            subject=f"Reminder - {overdue_days} days overdue",
+            message=message,
+            status='sent',
+            sent_at=timezone.now(),
+            notification_type='warning',
+            action_url=f'/enforcement/{list_id}'
+        )
+        
+        AuditLogService.log_action(
+            user=staff.user,
+            action_type='update',
+            description=f'Sent reminder to trader {trader.trader_id_code} from enforcement list {list_id}',
+            details={'trader_id': trader.id, 'channel': channel, 'overdue_days': overdue_days},
+            affected_entity='EnforcementList',
+            affected_id=list_id
+        )
+        
+        return Response({
+            'success': True,
+            'message': 'Reminder sent successfully',
+            'trader_id': trader.id,
+            'trader_name': trader.user.full_name if trader.user else 'Unknown',
+            'channels': {
+                'sms': sms_sent,
+                'email': email_sent
+            },
+            'overdue_days': overdue_days,
+            'total_due': total_due
+        }, status=status.HTTP_200_OK)
+
+
+class SendBulkReminderView(APIView):
+    """
+    Send reminders to all traders in an enforcement list.
+    
+    POST /api/v1/authority/enforcement-list/{list_id}/remind-all/
+    
+    Request Body:
+    {
+        "channel": "both",
+        "message": "Custom message"
+    }
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request, list_id):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            enforcement_list = EnforcementList.objects.get(id=list_id)
+        except EnforcementList.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Enforcement list not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        traders = enforcement_list.traders.select_related('user').all()
+        channel = request.data.get('channel', 'both')
+        custom_message = request.data.get('message', '')
+        
+        sent_count = 0
+        failed_count = 0
+        results = []
+        
+        for trader in traders:
+            if trader.last_payment_date:
+                overdue_days = (timezone.now().date() - trader.last_payment_date).days
+            else:
+                overdue_days = 30
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if overdue_days > 3:
+                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            total_due = (overdue_days * daily_levy) + penalty
+            
+            if custom_message:
+                message = custom_message
+            else:
+                message = f"""
+Habari {trader.user.full_name},
+
+Unakumbushwa kwamba bado haujalipa ushuru wako wa siku {overdue_days}.
+
+MUHTASARI WA DENI:
+Siku za Kuchelewa: {overdue_days}
+Ushuru Jumla: {overdue_days * daily_levy:,.0f} TZS
+Adhabu: {penalty:,.0f} TZS
+Jumla ya Deni: {total_due:,.0f} TZS
+
+Tafadhali lipa haraka.
+
+DMS Team
+"""
+            
+            sms_sent = False
+            email_sent = False
+            
+            try:
+                if channel in ['sms', 'both'] and trader.user and trader.user.phone_number:
+                    NotificationService.send_sms(
+                        trader.user.phone_number,
+                        message[:160],
+                        recipient=trader.user
+                    )
+                    sms_sent = True
+                
+                if channel in ['email', 'both'] and trader.user and trader.user.email:
+                    NotificationService.send_email(
+                        to_email=trader.user.email,
+                        subject=f"UKUMBUSHO - Deni la Ushuru ({trader.trader_id_code})",
+                        plain_message=message
+                    )
+                    email_sent = True
+                
+                if sms_sent or email_sent:
+                    sent_count += 1
+                else:
+                    failed_count += 1
+                
+                results.append({
+                    'trader_id': trader.id,
+                    'trader_name': trader.user.full_name if trader.user else 'Unknown',
+                    'success': sms_sent or email_sent,
+                    'sms_sent': sms_sent,
+                    'email_sent': email_sent
+                })
+                
+            except Exception as e:
+                failed_count += 1
+                results.append({
+                    'trader_id': trader.id,
+                    'trader_name': trader.user.full_name if trader.user else 'Unknown',
+                    'success': False,
+                    'error': str(e)
+                })
+        
+        AuditLogService.log_action(
+            user=staff.user,
+            action_type='update',
+            description=f'Sent bulk reminders to {sent_count} traders in enforcement list {list_id}',
+            details={'list_id': list_id, 'sent': sent_count, 'failed': failed_count},
+            affected_entity='EnforcementList',
+            affected_id=list_id
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'Bulk reminders sent to {sent_count} traders',
+            'total': len(traders),
+            'sent': sent_count,
+            'failed': failed_count,
+            'results': results
+        }, status=status.HTTP_200_OK)
+
+
+class RemoveTraderFromEnforcementView(APIView):
+    """
+    Remove a trader from enforcement list.
+    
+    POST /api/v1/authority/enforcement-list/{list_id}/remove/
+    
+    Request Body:
+    {
+        "trader_id": 123,
+        "reason": "Trader paid their dues"
+    }
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request, list_id):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            enforcement_list = EnforcementList.objects.get(id=list_id)
+        except EnforcementList.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Enforcement list not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        trader_id = request.data.get('trader_id')
+        reason = request.data.get('reason', 'Trader removed from enforcement list')
+        
+        if not trader_id:
+            return Response({
+                'success': False,
+                'error': 'trader_id is required'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            trader = enforcement_list.traders.get(id=trader_id)
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader not found in this enforcement list'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        enforcement_list.traders.remove(trader)
+        
+        AuditLogService.log_action(
+            user=staff.user,
+            action_type='update',
+            description=f'Removed trader {trader.trader_id_code} from enforcement list {list_id}',
+            details={'trader_id': trader.id, 'reason': reason},
+            affected_entity='EnforcementList',
+            affected_id=list_id
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'Trader {trader.trader_id_code} removed from enforcement list',
+            'trader_id': trader.id,
+            'trader_name': trader.user.full_name if trader.user else 'Unknown',
+            'reason': reason
+        }, status=status.HTTP_200_OK)
+
+
+class ExportEnforcementListCSVView(APIView):
+    """
+    Export enforcement list as CSV.
+    
+    GET /api/v1/authority/enforcement-list/{list_id}/export/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def get(self, request, list_id):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            enforcement_list = EnforcementList.objects.get(id=list_id)
+        except EnforcementList.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Enforcement list not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        response = HttpResponse(content_type='text/csv')
+        response['Content-Disposition'] = f'attachment; filename="enforcement_list_{list_id}_{timezone.now().strftime("%Y%m%d")}.csv"'
+        
+        writer = csv.writer(response)
+        
+        writer.writerow([
+            'Trader ID', 'Full Name', 'Phone Number', 'Category', 'Location',
+            'Zone', 'Status', 'Daily Levy', 'Overdue Days', 'Penalty',
+            'Total Due', 'Last Payment Date', 'Total Days Paid',
+            'Total Days Excused', 'Current Month Paid', 'Current Month Excused'
+        ])
+        
+        traders = enforcement_list.traders.select_related('user').all()
+        
+        for trader in traders:
+            if trader.last_payment_date:
+                overdue_days = (timezone.now().date() - trader.last_payment_date).days
+            else:
+                overdue_days = 30
+            
+            daily_levy = float(trader.fixed_daily_levy)
+            penalty = 0
+            if overdue_days > 3:
+                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            total_due = (overdue_days * daily_levy) + penalty
+            
+            writer.writerow([
+                trader.trader_id_code,
+                trader.user.full_name if trader.user else 'Unknown',
+                trader.user.phone_number if trader.user else '',
+                trader.category,
+                trader.location,
+                trader.assigned_zone,
+                trader.status,
+                daily_levy,
+                overdue_days,
+                round(penalty, 2),
+                round(total_due, 2),
+                trader.last_payment_date.strftime('%Y-%m-%d') if trader.last_payment_date else '',
+                trader.total_days_paid,
+                trader.total_days_excused,
+                trader.current_month_days_paid,
+                trader.current_month_days_excused
+            ])
+        
+        AuditLogService.log_action(
+            user=staff.user,
+            action_type='export_data',
+            description=f'Exported enforcement list {list_id} as CSV',
+            details={'list_id': list_id, 'trader_count': len(traders)},
+            affected_entity='EnforcementList',
+            affected_id=list_id
+        )
+        
+        return response
+
+
+class EnforcementListStatisticsView(APIView):
+    """
+    Get enforcement list statistics dashboard.
+    
+    GET /api/v1/authority/enforcement-list/statistics/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def get(self, request):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P002'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P002 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        today = timezone.now().date()
+        this_month_start = today.replace(day=1)
+        
+        lists = EnforcementList.objects.all()
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            lists = lists.filter(traders__assigned_zone=staff.assigned_zone)
+        
+        total_lists = lists.count()
+        pending_lists = lists.filter(status='pending').count()
+        in_progress_lists = lists.filter(status='in_progress').count()
+        completed_lists = lists.filter(status='completed').count()
+        
+        all_traders = TraderProfile.objects.filter(
+            enforcement_lists__in=lists
+        ).distinct()
+        
+        priority_stats = {
+            'critical': {'count': 0, 'traders': []},
+            'high': {'count': 0, 'traders': []},
+            'medium': {'count': 0, 'traders': []},
+            'low': {'count': 0, 'traders': []}
+        }
+        
+        for trader in all_traders:
+            if trader.last_payment_date:
+                days = (today - trader.last_payment_date).days
+            else:
+                days = 30
+            
+            if days > 30:
+                priority_stats['critical']['count'] += 1
+                priority_stats['critical']['traders'].append(trader.id)
+            elif days > 15:
+                priority_stats['high']['count'] += 1
+                priority_stats['high']['traders'].append(trader.id)
+            elif days > 7:
+                priority_stats['medium']['count'] += 1
+                priority_stats['medium']['traders'].append(trader.id)
+            else:
+                priority_stats['low']['count'] += 1
+                priority_stats['low']['traders'].append(trader.id)
+        
+        this_month_lists = lists.filter(date__gte=this_month_start)
+        this_month_created = this_month_lists.count()
+        this_month_completed = this_month_lists.filter(status='completed').count()
+        
+        completed_lists_with_dates = lists.filter(
+            status='completed',
+            completed_at__isnull=False
+        )
+        
+        avg_resolution_time = 0
+        if completed_lists_with_dates.exists():
+            total_time = 0
+            for el in completed_lists_with_dates:
+                if el.assigned_at:
+                    time_diff = (el.completed_at - el.assigned_at).total_seconds() / 3600
+                    total_time += time_diff
+            avg_resolution_time = round(total_time / completed_lists_with_dates.count(), 1)
+        
+        zone_stats = defaultdict(lambda: {'traders': 0, 'lists': 0})
+        for trader in all_traders:
+            zone = trader.assigned_zone or 'Unknown'
+            zone_stats[zone]['traders'] += 1
+        
+        for el in lists:
+            zone = el.assigned_to.assigned_zone if el.assigned_to and el.assigned_to.assigned_zone else 'Unknown'
+            zone_stats[zone]['lists'] += 1
+        
+        zone_distribution = [
+            {'zone': k, 'traders': v['traders'], 'lists': v['lists']}
+            for k, v in zone_stats.items()
+        ]
+        zone_distribution.sort(key=lambda x: x['traders'], reverse=True)
+        
+        return Response({
+            'success': True,
+            'statistics': {
+                'total_lists': total_lists,
+                'pending_lists': pending_lists,
+                'in_progress_lists': in_progress_lists,
+                'completed_lists': completed_lists,
+                'total_traders': all_traders.count(),
+                'priority_distribution': priority_stats,
+                'this_month': {
+                    'lists_created': this_month_created,
+                    'lists_completed': this_month_completed,
+                    'completion_rate': round((this_month_completed / this_month_created * 100) if this_month_created > 0 else 0, 1)
+                },
+                'avg_resolution_time_hours': avg_resolution_time,
+                'zone_distribution': zone_distribution
+            }
         }, status=status.HTTP_200_OK)
 
 
 # ============================================================================
-# TRADER OVERRIDE VIEWS (P009 required)
+# TRADER OVERRIDE VIEWS
 # ============================================================================
 
 class TraderOverrideCreateView(APIView):
@@ -1198,85 +2223,11 @@ class TraderOverrideApproveView(APIView):
 
 
 # ============================================================================
-# REPORTS VIEWS (P004 required for revenue reports)
+# REPORTS VIEWS
 # ============================================================================
 
-class GenerateRevenueReportView(APIView):
-    """Generate revenue report (Authority only) - POST /api/v1/authority/reports/revenue/"""
-    permission_classes = [IsAuthenticated, IsAuthority]
-    
-    def post(self, request):
-        staff = request.user.authority_profile
-        
-        if not staff.has_permission('P004'):
-            return Response({
-                'success': False,
-                'error': 'Permission denied. P004 required for revenue reports.'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        serializer = ReportGenerateSerializer(data=request.data)
-        
-        if not serializer.is_valid():
-            return Response({
-                'success': False,
-                'errors': serializer.errors
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        data = serializer.validated_data
-        
-        report = ReportService.generate_report(
-            report_type=data['report_type'],
-            parameters={
-                'start_date': data['start_date'],
-                'end_date': data['end_date'],
-                'zone': data.get('zone'),
-                'category': data.get('category')
-            },
-            generated_by_id=staff.id,
-            name=data.get('name'),
-            file_format=data.get('format', 'pdf')
-        )
-        
-        AuditLogService.log_action(
-            user=staff.user,
-            action_type='view_report',
-            description=f'Generated {data["report_type"]} report',
-            details={'report_type': data['report_type'], 'period': f"{data['start_date']} to {data['end_date']}"}
-        )
-        
-        return Response({
-            'success': True,
-            'message': 'Report generated successfully',
-            'report': SavedReportSerializer(report).data
-        }, status=status.HTTP_201_CREATED)
-
-
-class GenerateComplianceReportView(APIView):
-    """Generate compliance report (Authority only) - POST /api/v1/authority/reports/compliance/"""
-    permission_classes = [IsAuthenticated, IsAuthority]
-    
-    def post(self, request):
-        staff = request.user.authority_profile
-        
-        if not staff.has_permission('P004'):
-            return Response({
-                'success': False,
-                'error': 'Permission denied. P004 required.'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        month = int(request.data.get('month', timezone.now().month))
-        year = int(request.data.get('year', timezone.now().year))
-        
-        report_data = ReportService.get_compliance_report(month, year)
-        
-        return Response({
-            'success': True,
-            'report': report_data
-        }, status=status.HTTP_200_OK)
-
-
 class GenerateAdminReportView(APIView):
-    """Generate system performance report (Admin only - NO revenue) - POST /api/v1/admin/reports/"""
+    """Generate system performance report - POST /api/v1/admin/reports/"""
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def post(self, request):
@@ -1289,9 +2240,14 @@ class GenerateAdminReportView(APIView):
             today = timezone.now().date()
             today_start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
             
-            api_calls_today = StaffActivityLog.objects.filter(
+            api_calls_today = AuditLog.objects.filter(
                 created_at__range=(today_start, timezone.now())
             ).count()
+            
+            # ✅ FIXED: Using Payment model for revenue
+            total_revenue = Payment.objects.filter(
+                status='completed'
+            ).aggregate(total=Sum('amount'))['total'] or 0
             
             report_data = {
                 'system_uptime': 99.8,
@@ -1305,7 +2261,8 @@ class GenerateAdminReportView(APIView):
                 },
                 'api_calls_today': api_calls_today,
                 'active_staff': active_staff,
-                'total_staff': total_staff
+                'total_staff': total_staff,
+                'total_revenue': float(total_revenue)
             }
         elif report_type == 'staff_activity':
             activities = AuditLog.objects.filter(
@@ -1348,7 +2305,7 @@ class SavedReportsView(APIView):
 
 
 # ============================================================================
-# STAFF PERFORMANCE VIEWS (P015 required)
+# STAFF PERFORMANCE VIEWS
 # ============================================================================
 
 class StaffPerformanceListView(APIView):
@@ -1477,19 +2434,19 @@ class NotificationLogListView(APIView):
 
 
 # ============================================================================
-# ADMIN AUDIT LOGS VIEW (P010 required - Admin view)
+# ADMIN AUDIT LOGS VIEW
 # ============================================================================
 
 class AdminAuditLogListView(APIView):
-    """Get audit logs for admin (all system logs) - GET /api/v1/admin/audit-logs/"""
+    """Get audit logs for admin - GET /api/v1/admin/audit-logs/"""
     permission_classes = [IsAuthenticated, IsAdmin]
     
     def get(self, request):
-        logs = StaffActivityLog.objects.select_related('staff').order_by('-created_at')
+        logs = AuditLog.objects.select_related('user').order_by('-created_at')
         
         user_filter = request.query_params.get('user')
         if user_filter:
-            logs = logs.filter(staff__full_name__icontains=user_filter)
+            logs = logs.filter(user__full_name__icontains=user_filter)
         
         action_filter = request.query_params.get('action')
         if action_filter:
@@ -1511,9 +2468,9 @@ class AdminAuditLogListView(APIView):
         for log in logs_page:
             logs_data.append({
                 'id': log.id,
-                'user': log.staff.full_name if log.staff else 'System',
+                'user': log.user.full_name if log.user else 'System',
                 'action': log.action_type.upper(),
-                'details': log.action_description,
+                'details': log.description,
                 'time': log.created_at.strftime('%Y-%m-%d %H:%M:%S'),
                 'ip': log.ip_address or '-'
             })
@@ -1529,7 +2486,7 @@ class AdminAuditLogListView(APIView):
 
 
 # ============================================================================
-# SYSTEM METRICS VIEWS (Admin only - System health)
+# SYSTEM METRICS VIEWS
 # ============================================================================
 
 class SystemMetricsView(APIView):
@@ -1551,7 +2508,7 @@ class SystemMetricsView(APIView):
         today_start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
         today_end = timezone.make_aware(datetime.combine(today, datetime.max.time()))
         
-        metric.api_calls = StaffActivityLog.objects.filter(
+        metric.api_calls = AuditLog.objects.filter(
             created_at__range=(today_start, today_end)
         ).count()
         
@@ -1567,4 +2524,694 @@ class SystemMetricsView(APIView):
             'success': True,
             'today': SystemMetricSerializer(metric).data,
             'historical': serializer.data
+        }, status=status.HTTP_200_OK)
+
+
+# ============================================================================
+# AUTHORITY REPORT VIEWS - USING AUTHREPORTSERVICE
+# ============================================================================
+
+class AuthorityAvailableReportsView(APIView):
+    """
+    Get available reports for the logged-in authority user based on role.
+    GET /api/v1/authority/reports/available/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def get(self, request):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P004'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P004 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        available_reports = AuthReportService.get_available_reports(staff)
+        
+        return Response({
+            'success': True,
+            'reports': available_reports,
+            'user_role': staff.role_title,
+            'user_zone': staff.assigned_zone,
+            'has_full_access': staff.has_permission('P018')
+        }, status=status.HTTP_200_OK)
+
+
+class GenerateAuthorityRevenueReportView(APIView):
+    """
+    Generate Revenue Report - Only for Revenue Officer, Supervisor, Admin
+    POST /api/v1/authority/reports/revenue/generate/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request):
+        staff = request.user.authority_profile
+        
+        # Check P004 permission
+        if not staff.has_permission('P004'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P004 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Check role-based permission
+        if not AuthReportService.can_generate_revenue_report(staff):
+            return Response({
+                'success': False,
+                'error': 'You do not have permission to generate revenue reports. Required role: Revenue Officer, Supervisor, or Admin.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Validate required fields
+        start_date = request.data.get('start_date')
+        end_date = request.data.get('end_date')
+        format_type = request.data.get('format', 'json').lower()
+        
+        if not start_date or not end_date:
+            return Response({
+                'success': False,
+                'error': 'start_date and end_date are required'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            start = datetime.strptime(start_date, '%Y-%m-%d').date()
+            end = datetime.strptime(end_date, '%Y-%m-%d').date()
+        except ValueError:
+            return Response({
+                'success': False,
+                'error': 'Invalid date format. Use YYYY-MM-DD'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        if start > end:
+            return Response({
+                'success': False,
+                'error': 'Start date cannot be after end date'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # Get optional filters
+        zone = request.data.get('zone')
+        category = request.data.get('category')
+        
+        try:
+            # Generate report data
+            report_data = AuthReportService.generate_revenue_report(
+                start_date=start,
+                end_date=end,
+                authority=staff,
+                zone=zone,
+                category=category
+            )
+            
+            # Log the action
+            AuditLogService.log_action(
+                user=staff.user,
+                action_type='generate_report',
+                description=f'Generated revenue report for period {start_date} to {end_date}',
+                details={
+                    'start_date': start_date,
+                    'end_date': end_date,
+                    'zone': zone,
+                    'category': category,
+                    'format': format_type
+                },
+                affected_entity='Report',
+                affected_id=0
+            )
+            
+            # ✅ Handle different formats
+            if format_type == 'pdf':
+                try:
+                    # ✅ export_to_pdf returns bytes directly
+                    pdf_bytes = AuthReportService.export_to_pdf(report_data)
+                    
+                    # ✅ Check if it's a valid PDF
+                    if not pdf_bytes.startswith(b'%PDF'):
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Invalid PDF content'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Check if PDF has content
+                    if len(pdf_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Create response with proper headers
+                    response = HttpResponse(pdf_bytes, content_type='application/pdf')
+                    response['Content-Disposition'] = f'attachment; filename="revenue_report_{start_date}_to_{end_date}.pdf"'
+                    response['Content-Length'] = len(pdf_bytes)
+                    return response
+                    
+                except Exception as e:
+                    import traceback
+                    traceback.print_exc()
+                    return Response({
+                        'success': False,
+                        'error': f'PDF generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'excel':
+                try:
+                    # ✅ excel export returns BytesIO, need .getvalue()
+                    excel_buffer = AuthReportService.export_to_excel(report_data)
+                    excel_bytes = excel_buffer.getvalue()
+                    
+                    # ✅ Check if Excel has content
+                    if len(excel_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'Excel generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    response = HttpResponse(
+                        excel_bytes, 
+                        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    )
+                    response['Content-Disposition'] = f'attachment; filename="revenue_report_{start_date}_to_{end_date}.xlsx"'
+                    response['Content-Length'] = len(excel_bytes)
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'Excel generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'csv':
+                try:
+                    # ✅ csv export returns string
+                    csv_content = AuthReportService.export_to_csv(report_data)
+                    
+                    response = HttpResponse(csv_content, content_type='text/csv')
+                    response['Content-Disposition'] = f'attachment; filename="revenue_report_{start_date}_to_{end_date}.csv"'
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'CSV generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            else:
+                # ✅ Return JSON for default
+                return Response({
+                    'success': True,
+                    'report': report_data
+                }, status=status.HTTP_200_OK)
+                
+        except PermissionError as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_403_FORBIDDEN)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return Response({
+                'success': False,
+                'error': f'Failed to generate report: {str(e)}'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class GenerateAuthorityComplianceReportView(APIView):
+    """
+    Generate Compliance Report - Available to Field Officer, Revenue Officer, Supervisor, Admin
+    POST /api/v1/authority/reports/compliance/generate/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request):
+        staff = request.user.authority_profile
+        
+        # Check P004 permission
+        if not staff.has_permission('P004'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P004 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Check role-based permission
+        if not AuthReportService.can_generate_compliance_report(staff):
+            return Response({
+                'success': False,
+                'error': 'You do not have permission to generate compliance reports. Required role: Field Officer, Revenue Officer, Supervisor, or Admin.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Validate required fields
+        month = request.data.get('month')
+        year = request.data.get('year')
+        format_type = request.data.get('format', 'json').lower()
+        
+        if not month or not year:
+            return Response({
+                'success': False,
+                'error': 'month and year are required'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            month = int(month)
+            year = int(year)
+            if month < 1 or month > 12:
+                raise ValueError("Month must be between 1 and 12")
+        except ValueError:
+            return Response({
+                'success': False,
+                'error': 'Invalid month or year. Month must be 1-12'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # Get optional filters
+        zone = request.data.get('zone')
+        
+        try:
+            # Generate report data
+            report_data = AuthReportService.generate_compliance_report(
+                month=month,
+                year=year,
+                authority=staff,
+                zone=zone
+            )
+            
+            # Log the action
+            AuditLogService.log_action(
+                user=staff.user,
+                action_type='generate_report',
+                description=f'Generated compliance report for {month}/{year}',
+                details={
+                    'month': month,
+                    'year': year,
+                    'zone': zone,
+                    'format': format_type
+                },
+                affected_entity='Report',
+                affected_id=0
+            )
+            
+            # ✅ Handle different formats
+            if format_type == 'pdf':
+                try:
+                    # ✅ export_to_pdf returns bytes directly
+                    pdf_bytes = AuthReportService.export_to_pdf(report_data)
+                    
+                    # ✅ Check if it's a valid PDF
+                    if not pdf_bytes.startswith(b'%PDF'):
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Invalid PDF content'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Check if PDF has content
+                    if len(pdf_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Create response with proper headers
+                    response = HttpResponse(pdf_bytes, content_type='application/pdf')
+                    response['Content-Disposition'] = f'attachment; filename="compliance_report_{year}_{month:02d}.pdf"'
+                    response['Content-Length'] = len(pdf_bytes)
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'PDF generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'excel':
+                try:
+                    excel_content = AuthReportService.export_to_excel(report_data)
+                    excel_bytes = excel_content.getvalue()
+                    
+                    if len(excel_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'Excel generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    response = HttpResponse(
+                        excel_bytes, 
+                        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    )
+                    response['Content-Disposition'] = f'attachment; filename="compliance_report_{year}_{month:02d}.xlsx"'
+                    response['Content-Length'] = len(excel_bytes)
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'Excel generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'csv':
+                try:
+                    csv_content = AuthReportService.export_to_csv(report_data)
+                    
+                    response = HttpResponse(csv_content, content_type='text/csv')
+                    response['Content-Disposition'] = f'attachment; filename="compliance_report_{year}_{month:02d}.csv"'
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'CSV generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            else:
+                # ✅ Return JSON for default
+                return Response({
+                    'success': True,
+                    'report': report_data
+                }, status=status.HTTP_200_OK)
+                
+        except PermissionError as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_403_FORBIDDEN)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return Response({
+                'success': False,
+                'error': f'Failed to generate report: {str(e)}'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class GenerateAuthorityTraderReportView(APIView):
+    """
+    Generate Trader Report - Available to Desk Officer, Revenue Officer, Supervisor, Admin
+    POST /api/v1/authority/reports/trader/generate/
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def post(self, request):
+        staff = request.user.authority_profile
+        
+        # Check P004 permission
+        if not staff.has_permission('P004'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P004 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Check role-based permission
+        if not AuthReportService.can_generate_trader_report(staff):
+            return Response({
+                'success': False,
+                'error': 'You do not have permission to generate trader reports. Required role: Desk Officer, Revenue Officer, Supervisor, or Admin.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        # Get optional filters
+        zone = request.data.get('zone')
+        status_filter = request.data.get('status')
+        format_type = request.data.get('format', 'json').lower()
+        
+        # Validate status filter
+        if status_filter and status_filter not in ['active', 'suspended', 'inactive']:
+            return Response({
+                'success': False,
+                'error': 'Invalid status. Allowed: active, suspended, inactive'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            # Generate report data
+            report_data = AuthReportService.generate_trader_report(
+                authority=staff,
+                zone=zone,
+                status=status_filter
+            )
+            
+            # Log the action
+            AuditLogService.log_action(
+                user=staff.user,
+                action_type='generate_report',
+                description=f'Generated trader report',
+                details={
+                    'zone': zone,
+                    'status': status_filter,
+                    'format': format_type
+                },
+                affected_entity='Report',
+                affected_id=0
+            )
+            
+            # ✅ Handle different formats
+            if format_type == 'pdf':
+                try:
+                    # ✅ export_to_pdf returns bytes directly
+                    pdf_bytes = AuthReportService.export_to_pdf(report_data)
+                    
+                    # ✅ Check if it's a valid PDF
+                    if not pdf_bytes.startswith(b'%PDF'):
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Invalid PDF content'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Check if PDF has content
+                    if len(pdf_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'PDF generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    # ✅ Create response with proper headers
+                    response = HttpResponse(pdf_bytes, content_type='application/pdf')
+                    response['Content-Disposition'] = f'attachment; filename="trader_report_{timezone.now().strftime("%Y%m%d")}.pdf"'
+                    response['Content-Length'] = len(pdf_bytes)
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'PDF generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'excel':
+                try:
+                    excel_content = AuthReportService.export_to_excel(report_data)
+                    excel_bytes = excel_content.getvalue()
+                    
+                    if len(excel_bytes) < 100:
+                        return Response({
+                            'success': False,
+                            'error': 'Excel generation failed: Generated file is too small'
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    
+                    response = HttpResponse(
+                        excel_bytes, 
+                        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    )
+                    response['Content-Disposition'] = f'attachment; filename="trader_report_{timezone.now().strftime("%Y%m%d")}.xlsx"'
+                    response['Content-Length'] = len(excel_bytes)
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'Excel generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            elif format_type == 'csv':
+                try:
+                    csv_content = AuthReportService.export_to_csv(report_data)
+                    
+                    response = HttpResponse(csv_content, content_type='text/csv')
+                    response['Content-Disposition'] = f'attachment; filename="trader_report_{timezone.now().strftime("%Y%m%d")}.csv"'
+                    return response
+                    
+                except Exception as e:
+                    return Response({
+                        'success': False,
+                        'error': f'CSV generation failed: {str(e)}'
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            
+            else:
+                # ✅ Return JSON for default
+                return Response({
+                    'success': True,
+                    'report': report_data
+                }, status=status.HTTP_200_OK)
+                
+        except PermissionError as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_403_FORBIDDEN)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return Response({
+                'success': False,
+                'error': f'Failed to generate report: {str(e)}'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+# apps/management/views.py - Add this class
+
+class RevenueHistoryView(APIView):
+    """
+    Get revenue history for chart with targets.
+    
+    GET /api/v1/authority/reports/revenue-history/
+    
+    Query params:
+    - range: week | month | year (default: week)
+    
+    Returns:
+    - chart_data: Array of {date, revenue, target}
+    - statistics: {total, average, max, target_total, achievement_rate}
+    """
+    permission_classes = [IsAuthenticated, IsAuthority]
+    
+    def get(self, request):
+        staff = request.user.authority_profile
+        
+        if not staff.has_permission('P004'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P004 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        range_param = request.query_params.get('range', 'week')
+        today = timezone.now().date()
+        
+        # ============================================
+        # TARGET CONFIGURATION (Fixed values)
+        # ============================================
+        TARGET_DAILY = 100000      # 100,000 TZS per day
+        TARGET_WEEKLY = 700000     # 700,000 TZS per week
+        TARGET_MONTHLY = 2800000   # 2,800,000 TZS per month
+        TARGET_YEARLY = 33600000   # 33,600,000 TZS per year
+        
+        # ============================================
+        # DATE RANGE SETUP
+        # ============================================
+        if range_param == 'week':
+            start_date = today - timedelta(days=6)
+            date_format = '%a'
+            label_format = '%A, %d %b'
+            num_days = 7
+            target_total = TARGET_WEEKLY
+            target_per_day = TARGET_DAILY
+        elif range_param == 'month':
+            start_date = today - timedelta(days=29)
+            date_format = '%d %b'
+            label_format = '%B %d'
+            num_days = 30
+            target_total = TARGET_MONTHLY
+            target_per_day = TARGET_MONTHLY / 30
+        else:  # year
+            start_date = today - timedelta(days=364)
+            date_format = '%b'
+            label_format = '%B %Y'
+            num_days = 365
+            target_total = TARGET_YEARLY
+            target_per_day = TARGET_YEARLY / 365
+        
+        # ============================================
+        # GET REAL REVENUE FROM PAYMENT MODEL
+        # ============================================
+        payments = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=start_date,
+            payment_for_date__lte=today
+        )
+        
+        # Group by date
+        revenue_by_date = payments.values('payment_for_date').annotate(
+            total=Sum('amount')
+        ).order_by('payment_for_date')
+        
+        # Create lookup dict
+        revenue_map = {}
+        for item in revenue_by_date:
+            revenue_map[item['payment_for_date']] = float(item['total'])
+        
+        # ============================================
+        # BUILD CHART DATA WITH TARGETS
+        # ============================================
+        chart_data = []
+        total_revenue = 0
+        days_with_data = 0
+        
+        current_date = start_date
+        while current_date <= today:
+            date_str = current_date.strftime(date_format)
+            label = current_date.strftime(label_format)
+            revenue = revenue_map.get(current_date, 0)
+            
+            # Calculate target for this specific day
+            # Use daily target base, but can be adjusted for weekends if needed
+            is_weekend = current_date.weekday() in [5, 6]  # Saturday, Sunday
+            daily_target = target_per_day * (0.8 if is_weekend else 1.0)
+            
+            chart_data.append({
+                'day': date_str,
+                'full_date': current_date.isoformat(),
+                'label': label,
+                'revenue': revenue,
+                'target': round(daily_target, 2),
+                'is_weekend': is_weekend,
+                'date_index': (current_date - start_date).days
+            })
+            
+            total_revenue += revenue
+            if revenue > 0:
+                days_with_data += 1
+            
+            current_date += timedelta(days=1)
+        
+        # ============================================
+        # CALCULATE STATISTICS
+        # ============================================
+        max_revenue = max([d['revenue'] for d in chart_data]) if chart_data else 0
+        avg_revenue = total_revenue / num_days if num_days > 0 else 0
+        
+        # Daily target achievement
+        days_meeting_target = sum(
+            1 for d in chart_data 
+            if d['revenue'] >= d['target'] and d['revenue'] > 0
+        )
+        
+        # Overall achievement rate
+        achievement_rate = round(
+            (days_meeting_target / num_days * 100) if num_days > 0 else 0,
+            1
+        )
+        
+        # Target achievement based on revenue
+        target_achievement = round(
+            (total_revenue / target_total * 100) if target_total > 0 else 0,
+            1
+        )
+        
+        return Response({
+            'success': True,
+            'data': {
+                'chart_data': chart_data,
+                'range': range_param,
+                'targets': {
+                    'daily': TARGET_DAILY,
+                    'weekly': TARGET_WEEKLY,
+                    'monthly': TARGET_MONTHLY,
+                    'yearly': TARGET_YEARLY,
+                    'current_target': target_total,
+                    'current_period': range_param
+                },
+                'statistics': {
+                    'total_revenue': round(total_revenue, 2),
+                    'average_daily': round(avg_revenue, 2),
+                    'max_daily': round(max_revenue, 2),
+                    'days_with_data': days_with_data,
+                    'total_days': num_days,
+                    'days_meeting_target': days_meeting_target,
+                    'target_total': target_total,
+                    'target_achievement': target_achievement,
+                    'achievement_rate': achievement_rate,
+                    'remaining_to_target': round(max(0, target_total - total_revenue), 2)
+                }
+            }
         }, status=status.HTTP_200_OK)

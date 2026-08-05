@@ -1,373 +1,216 @@
+# apps/core/admin.py - UPDATED (Remove DeclarationSettings)
+
 from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin
 from django.utils.html import format_html
 from .models import (
     User, TraderProfile, AuthorityProfile, AdminProfile,
-    OTP, IDCard, InAppNotification, SystemConfig,
-    StaffTask, StaffMessage, StaffActivityLog, StaffZone,
-    LevyCategory, PenaltyConfig, PaymentMode, DeclarationSettings
+    OTP, IDCard,
+    LevyCategory, PenaltyConfig, PaymentMode,
+    Zone, ZoneAssignmentLog
 )
+
+# ============================================
+# ❌ REMOVED: DeclarationSettings
+# ============================================
 
 
 @admin.register(User)
-class UserAdmin(admin.ModelAdmin):
-    list_display = ('id', 'username', 'full_name', 'phone_number', 'user_type', 'is_active', 'created_at')
+class CustomUserAdmin(UserAdmin):
+    """User Admin - Customized for DMS"""
+    list_display = ('username', 'phone_number', 'full_name', 'user_type', 'is_active', 'created_at')
     list_filter = ('user_type', 'is_active', 'created_at')
-    search_fields = ('username', 'full_name', 'phone_number', 'email')
-    readonly_fields = ('created_at',)
+    search_fields = ('username', 'phone_number', 'email', 'full_name')
+    ordering = ('-created_at',)
     
-    fieldsets = (
-        ('Account Information', {
-            'fields': ('username', 'password', 'user_type', 'is_active')
+    fieldsets = UserAdmin.fieldsets + (
+        ('DMS Custom Fields', {
+            'fields': ('phone_number', 'full_name', 'user_type', 'photo', 'force_password_change'),
         }),
-        ('Personal Information', {
-            'fields': ('full_name', 'phone_number', 'email', 'photo')
-        }),
-        ('Security', {
-            'fields': ('force_password_change',),
-            'classes': ('collapse',)
-        }),
-        ('Timestamps', {
-            'fields': ('created_at',),
-            'classes': ('collapse',)
-        })
     )
 
 
 @admin.register(TraderProfile)
 class TraderProfileAdmin(admin.ModelAdmin):
-    list_display = ('trader_id_code', 'user', 'category', 'payment_mode', 'status', 'registration_date')
-    list_filter = ('category', 'payment_mode', 'status', 'registration_method', 'registration_date')
+    """Trader Profile Admin"""
+    list_display = ('trader_id_code', 'user', 'category', 'payment_mode', 'status', 'assigned_zone')
+    list_filter = ('category', 'payment_mode', 'status', 'registration_method', 'assigned_zone')
     search_fields = ('trader_id_code', 'user__full_name', 'user__phone_number', 'location')
     readonly_fields = ('trader_id_code', 'registration_date', 'created_at', 'updated_at')
+    raw_id_fields = ('user', 'registered_by')
     
     fieldsets = (
         ('Trader Information', {
-            'fields': ('user', 'trader_id_code', 'status')
+            'fields': ('user', 'trader_id_code', 'business_type', 'physical_setup')
         }),
-        ('Business Details', {
-            'fields': ('business_type', 'physical_setup', 'estimated_sales', 'location', 'assigned_zone')
+        ('Sales & Location', {
+            'fields': ('estimated_sales', 'location', 'assigned_zone')
         }),
-        ('System Configuration', {
-            'fields': ('category', 'payment_mode', 'receive_reminders', 'reminder_preferences')
+        ('Category & Levy', {
+            'fields': ('category', 'fixed_daily_levy', 'fixed_monthly_levy')
         }),
-        ('Registration Details', {
-            'fields': ('registration_method', 'registered_by', 'registration_date'),
-            'classes': ('collapse',)
+        ('Payment & Status', {
+            'fields': ('payment_mode', 'status', 'registration_method', 'registered_by')
         }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
+        ('Tracking', {
+            'fields': ('missed_days', 'excused_days', 'last_payment_date')
+        }),
+        ('System', {
+            'fields': ('registration_date', 'created_at', 'updated_at')
+        }),
     )
 
 
 @admin.register(AuthorityProfile)
 class AuthorityProfileAdmin(admin.ModelAdmin):
-    list_display = ('employee_id', 'full_name', 'role_title', 'department', 'assigned_zone', 'is_active', 'created_at')
-    list_filter = ('is_active', 'assigned_zone', 'department', 'created_at')
+    """Authority Profile Admin"""
+    list_display = ('employee_id', 'full_name', 'email', 'role_title', 'assigned_zone', 'is_active')
+    list_filter = ('is_active', 'role_title', 'department', 'assigned_zone')
     search_fields = ('employee_id', 'full_name', 'email', 'phone_number')
-    readonly_fields = ('created_at', 'updated_at')
+    raw_id_fields = ('user',)
     
     fieldsets = (
-        ('Basic Information', {
+        ('Staff Information', {
             'fields': ('user', 'employee_id', 'full_name', 'email', 'phone_number')
         }),
-        ('Job Information', {
+        ('Role & Zone', {
             'fields': ('role_title', 'department', 'assigned_zone', 'supervisor_id')
         }),
         ('Permissions', {
-            'fields': ('permissions',),
-            'description': 'Assign permissions from P001 to P020. Hold Ctrl to select multiple.'
+            'fields': ('permissions',)
         }),
         ('Status', {
             'fields': ('is_active', 'last_login_ip', 'last_activity')
         }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
+        ('System', {
+            'fields': ('created_at', 'updated_at')
+        }),
     )
-    
-    filter_horizontal = ()
-    
-    def get_form(self, request, obj=None, **kwargs):
-        form = super().get_form(request, obj, **kwargs)
-        form.base_fields['permissions'].help_text = """
-        Available Permissions:<br>
-        <strong>Enforcement:</strong> P001 - Verify Payments, P002 - View Enforcement List<br>
-        <strong>Configuration:</strong> P003 - Set Levy Rules, P004 - Generate Reports, P005 - Manage Location QR Codes<br>
-        <strong>General:</strong> P006 - View Dashboard<br>
-        <strong>Customer Service:</strong> P007 - Manage Appeals<br>
-        <strong>Trader Management:</strong> P008 - Set Payment Mode, P009 - Override System, P010 - View Audit Logs<br>
-        <strong>Registration:</strong> P011 - Manage Traders, P012 - Register Traders, P013 - Print ID Cards<br>
-        <strong>Communication:</strong> P014 - Manage News<br>
-        <strong>Supervision:</strong> P015 - View Staff Activities, P016 - Assign Tasks<br>
-        <strong>Administration:</strong> P017 - Manage Staff, P018 - View All Data, P019 - Export Data, P020 - System Configuration
-        """
-        return form
 
 
 @admin.register(AdminProfile)
 class AdminProfileAdmin(admin.ModelAdmin):
+    """Admin Profile Admin"""
     list_display = ('user', 'role', 'created_at')
     search_fields = ('user__username', 'user__full_name')
-    readonly_fields = ('created_at',)
+    raw_id_fields = ('user',)
 
 
 @admin.register(OTP)
 class OTPAdmin(admin.ModelAdmin):
-    list_display = ('id', 'user', 'otp_code', 'otp_type', 'is_used', 'expires_at', 'created_at')
-    list_filter = ('otp_type', 'is_used', 'created_at')
-    search_fields = ('user__username', 'user__full_name', 'otp_code')
-    readonly_fields = ('created_at',)
-    
-    def has_add_permission(self, request):
-        return False
-    
-    def has_change_permission(self, request, obj=None):
-        return False
+    """OTP Admin"""
+    list_display = ('user', 'otp_code', 'otp_type', 'is_used', 'expires_at', 'created_at')
+    list_filter = ('otp_type', 'is_used')
+    search_fields = ('user__username', 'user__phone_number', 'otp_code')
+    raw_id_fields = ('user',)
 
 
 @admin.register(IDCard)
 class IDCardAdmin(admin.ModelAdmin):
-    list_display = ('card_number', 'trader', 'issue_date', 'expiry_date', 'status', 'qr_preview')
-    list_filter = ('status', 'issue_date', 'expiry_date')
+    """ID Card Admin"""
+    list_display = ('card_number', 'trader', 'status', 'issue_date', 'expiry_date')
+    list_filter = ('status',)
     search_fields = ('card_number', 'trader__trader_id_code', 'trader__user__full_name')
-    readonly_fields = ('card_number', 'issue_date', 'created_at', 'updated_at')
+    raw_id_fields = ('trader',)
     
-    def qr_preview(self, obj):
-        if obj.qr_code:
-            return format_html('<img src="{}" width="50" height="50" />', obj.qr_code.url)
-        return '-'
-    qr_preview.short_description = 'QR Code'
+    def get_photo_url(self, obj):
+        if obj.trader.user.photo:
+            return format_html('<img src="{}" width="50" height="50" />', obj.trader.user.photo.url)
+        return "-"
+    get_photo_url.short_description = "Photo"
 
 
-@admin.register(InAppNotification)
-class InAppNotificationAdmin(admin.ModelAdmin):
-    list_display = ('title', 'recipient_type', 'recipient_id', 'notification_type', 'is_read', 'created_at')
-    list_filter = ('recipient_type', 'notification_type', 'is_read', 'created_at')
-    search_fields = ('title', 'message')
-    readonly_fields = ('created_at', 'read_at')
-    
-    def has_add_permission(self, request):
-        return True
-    
-    def has_change_permission(self, request, obj=None):
-        return False
+# ============================================
+# ZONE ADMIN
+# ============================================
 
-
-@admin.register(SystemConfig)
-class SystemConfigAdmin(admin.ModelAdmin):
-    list_display = ('config_key', 'is_active', 'updated_at')
-    search_fields = ('config_key', 'description')
-    readonly_fields = ('created_at', 'updated_at')
-    
-    fieldsets = (
-        ('Configuration', {
-            'fields': ('config_key', 'config_value', 'description')
-        }),
-        ('Status', {
-            'fields': ('is_active', 'updated_by')
-        }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
-    )
-
-
-@admin.register(StaffTask)
-class StaffTaskAdmin(admin.ModelAdmin):
-    list_display = ('title', 'assigned_to', 'assigned_by', 'priority', 'status', 'due_date', 'created_at')
-    list_filter = ('priority', 'status', 'due_date', 'created_at')
-    search_fields = ('title', 'description', 'assigned_to__full_name', 'assigned_by__full_name')
-    readonly_fields = ('created_at', 'updated_at')
-    
-    fieldsets = (
-        ('Task Details', {
-            'fields': ('title', 'description', 'attachment')
-        }),
-        ('Assignment', {
-            'fields': ('assigned_to', 'assigned_by')
-        }),
-        ('Priority & Status', {
-            'fields': ('priority', 'status', 'due_date', 'completed_at')
-        }),
-        ('Notes', {
-            'fields': ('notes',),
-            'classes': ('collapse',)
-        }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
-    )
-
-
-@admin.register(StaffMessage)
-class StaffMessageAdmin(admin.ModelAdmin):
-    list_display = ('subject', 'sender', 'receiver', 'message_type', 'is_read', 'is_urgent', 'created_at')
-    list_filter = ('message_type', 'is_read', 'is_urgent', 'created_at')
-    search_fields = ('subject', 'message', 'sender__full_name', 'receiver__full_name')
-    readonly_fields = ('created_at',)
-    
-    fieldsets = (
-        ('Message Details', {
-            'fields': ('subject', 'message')
-        }),
-        ('Sender & Receiver', {
-            'fields': ('sender', 'receiver', 'receiver_role', 'receiver_zone')
-        }),
-        ('Type & Status', {
-            'fields': ('message_type', 'is_read', 'read_at', 'is_urgent')
-        }),
-        ('Timestamps', {
-            'fields': ('created_at',),
-            'classes': ('collapse',)
-        })
-    )
-
-
-@admin.register(StaffActivityLog)
-class StaffActivityLogAdmin(admin.ModelAdmin):
-    list_display = ('staff', 'action_type', 'action_description', 'affected_entity', 'created_at')
-    list_filter = ('action_type', 'created_at')
-    search_fields = ('staff__full_name', 'action_description', 'affected_entity')
-    readonly_fields = ('created_at',)
-    
-    def has_add_permission(self, request):
-        return False
-    
-    def has_change_permission(self, request, obj=None):
-        return False
-    
-    def has_delete_permission(self, request, obj=None):
-        return False
-
-
-@admin.register(StaffZone)
-class StaffZoneAdmin(admin.ModelAdmin):
-    list_display = ('name', 'code', 'supervisor', 'is_active', 'created_at')
-    list_filter = ('is_active', 'created_at')
-    search_fields = ('name', 'code', 'description')
-    readonly_fields = ('created_at', 'updated_at')
+@admin.register(Zone)
+class ZoneAdmin(admin.ModelAdmin):
+    """Zone Admin"""
+    list_display = ('name', 'code', 'region', 'district', 'trader_count', 'staff_count', 'is_active', 'is_default')
+    list_filter = ('is_active', 'is_default', 'region', 'district')
+    search_fields = ('name', 'code', 'description', 'covered_areas')
+    raw_id_fields = ('supervisor',)
     
     fieldsets = (
         ('Zone Information', {
-            'fields': ('name', 'code', 'description')
+            'fields': ('name', 'code', 'description', 'covered_areas')
+        }),
+        ('Location', {
+            'fields': ('region', 'district', 'shehia_count')
+        }),
+        ('Geo Data', {
+            'fields': ('center_lat', 'center_lng', 'boundary_coordinates')
         }),
         ('Assignment', {
-            'fields': ('supervisor',)
+            'fields': ('supervisor', 'is_active', 'display_order', 'is_default')
         }),
-        ('Status', {
-            'fields': ('is_active',)
+        ('Statistics', {
+            'fields': ('trader_count', 'staff_count')
         }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
+        ('System', {
+            'fields': ('created_at', 'updated_at')
+        }),
     )
+    
+    def get_readonly_fields(self, request, obj=None):
+        if obj:
+            return ('trader_count', 'staff_count', 'created_at', 'updated_at')
+        return ()
 
 
-# ============================================================================
-# AUTHORITY SETTINGS ADMIN REGISTRATIONS
-# ============================================================================
+@admin.register(ZoneAssignmentLog)
+class ZoneAssignmentLogAdmin(admin.ModelAdmin):
+    """Zone Assignment Log Admin"""
+    list_display = ('trader', 'new_zone', 'assignment_method', 'created_at')
+    list_filter = ('assignment_method', 'created_at')
+    search_fields = ('trader__trader_id_code', 'trader__user__full_name', 'new_zone', 'old_zone')
+    raw_id_fields = ('trader', 'assigned_by')
+    readonly_fields = ('created_at',)
+
+
+# ============================================
+# LEVY CATEGORY ADMIN
+# ============================================
 
 @admin.register(LevyCategory)
 class LevyCategoryAdmin(admin.ModelAdmin):
-    list_display = ('code', 'name', 'percentage', 'daily_minimum', 'monthly_minimum', 'is_active', 'display_order')
-    list_filter = ('is_active', 'display_order')
+    """Levy Category Admin"""
+    list_display = ('code', 'name', 'percentage', 'daily_minimum', 'monthly_minimum', 'is_active')
+    list_filter = ('is_active',)
     search_fields = ('code', 'name', 'description')
-    readonly_fields = ('monthly_minimum', 'created_at', 'updated_at')
-    
-    fieldsets = (
-        ('Category Information', {
-            'fields': ('code', 'name', 'description', 'color')
-        }),
-        ('Levy Calculation', {
-            'fields': ('percentage', 'daily_minimum', 'monthly_minimum')
-        }),
-        ('Sales Range', {
-            'fields': ('min_daily_sales', 'max_daily_sales')
-        }),
-        ('Settings', {
-            'fields': ('is_active', 'display_order', 'created_by')
-        }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
-    )
+    raw_id_fields = ('created_by',)
 
+
+# ============================================
+# PENALTY CONFIG ADMIN
+# ============================================
 
 @admin.register(PenaltyConfig)
 class PenaltyConfigAdmin(admin.ModelAdmin):
+    """Penalty Config Admin"""
     list_display = ('category', 'penalty_type', 'penalty_value', 'min_penalty', 'max_penalty', 'is_active')
     list_filter = ('penalty_type', 'is_active')
     search_fields = ('category__code', 'category__name')
-    readonly_fields = ('updated_at',)
-    
-    fieldsets = (
-        ('Penalty Configuration', {
-            'fields': ('category', 'penalty_type', 'penalty_value')
-        }),
-        ('Limits', {
-            'fields': ('min_penalty', 'max_penalty')
-        }),
-        ('Status', {
-            'fields': ('is_active', 'updated_by')
-        }),
-        ('Timestamps', {
-            'fields': ('updated_at',),
-            'classes': ('collapse',)
-        })
-    )
+    raw_id_fields = ('category', 'updated_by')
 
+
+# ============================================
+# PAYMENT MODE ADMIN
+# ============================================
 
 @admin.register(PaymentMode)
 class PaymentModeAdmin(admin.ModelAdmin):
-    list_display = ('code', 'name', 'is_default', 'allow_switch', 'is_active', 'display_order')
-    list_filter = ('is_default', 'allow_switch', 'is_active')
+    """Payment Mode Admin"""
+    list_display = ('code', 'name', 'is_active', 'is_default', 'allow_switch', 'display_order')
+    list_filter = ('is_active', 'is_default', 'allow_switch')
     search_fields = ('code', 'name', 'description')
-    readonly_fields = ('created_at', 'updated_at')
-    
-    fieldsets = (
-        ('Mode Information', {
-            'fields': ('code', 'name', 'description')
-        }),
-        ('Settings', {
-            'fields': ('interval_days', 'is_default', 'allow_switch', 'display_order')
-        }),
-        ('Status', {
-            'fields': ('is_active', 'created_by')
-        }),
-        ('Timestamps', {
-            'fields': ('created_at', 'updated_at'),
-            'classes': ('collapse',)
-        })
-    )
+    raw_id_fields = ('created_by',)
 
 
-@admin.register(DeclarationSettings)
-class DeclarationSettingsAdmin(admin.ModelAdmin):
-    list_display = ('start_day', 'end_day', 'grace_days', 'allow_late_declaration', 'updated_at')
-    readonly_fields = ('updated_at',)
-    
-    fieldsets = (
-        ('Declaration Period', {
-            'fields': ('start_day', 'end_day')
-        }),
-        ('Penalty Rules', {
-            'fields': ('grace_days', 'allow_late_declaration')
-        }),
-        ('Timestamps', {
-            'fields': ('updated_by', 'updated_at'),
-            'classes': ('collapse',)
-        })
-    )
-    
-    def has_add_permission(self, request):
-        # Only allow one instance
-        if DeclarationSettings.objects.exists():
-            return False
-        return True
+# ============================================
+# ❌ REMOVED: DeclarationSettings Admin
+# ============================================
+# @admin.register(DeclarationSettings)  # REMOVED
+# class DeclarationSettingsAdmin(admin.ModelAdmin):
+#     pass

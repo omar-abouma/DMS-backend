@@ -1,15 +1,24 @@
+# apps/trading/models.py - COMPLETE FIXED VERSION
+# PURE FIXED LEVY SYSTEM - NO DECLARATION
+
 from django.db import models
 from django.utils import timezone
-from apps.core.models import TraderProfile, AuthorityProfile, PaymentMode, LevyCategory
+from django.core.validators import MinValueValidator
+from apps.core.models import TraderProfile, AuthorityProfile
 
+
+# ============================================
+# PAYMENT MODEL
+# ============================================
 
 class Payment(models.Model):
-    """Payment Model - 100% to authority, NO wallet split"""
+    """Payment Model - For fixed levy system"""
     
     PAYMENT_STATUS = [
         ('pending', 'Pending'),
         ('completed', 'Completed'),
-        ('failed', 'Failed')
+        ('failed', 'Failed'),
+        ('refunded', 'Refunded'),
     ]
     
     PAYMENT_METHODS = [
@@ -18,8 +27,16 @@ class Payment(models.Model):
         ('other', 'Other')
     ]
     
-    trader = models.ForeignKey(TraderProfile, on_delete=models.CASCADE, related_name='payments')
-    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    trader = models.ForeignKey(
+        TraderProfile, 
+        on_delete=models.CASCADE, 
+        related_name='payments'
+    )
+    amount = models.DecimalField(
+        max_digits=12, 
+        decimal_places=2,
+        validators=[MinValueValidator(0)]
+    )
     reference = models.CharField(max_length=100, unique=True)
     checkout_id = models.CharField(max_length=100, null=True, blank=True)
     receipt_number = models.CharField(max_length=100, null=True, blank=True)
@@ -32,205 +49,240 @@ class Payment(models.Model):
     email_sent = models.BooleanField(default=False)
     metadata = models.JSONField(null=True, blank=True)
     
-    # NEW: Link to specific day for daily payments
-    declaration = models.ForeignKey('Declaration', on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
-    payment_for_date = models.DateField(null=True, blank=True, help_text="Specific date this payment covers (for daily mode)")
+    # Track specific date for daily payments
+    # ✅ FIXED: Added null=True, blank=True for migration compatibility
+    payment_for_date = models.DateField(
+        null=True,          # ✅ ADDED
+        blank=True,         # ✅ ADDED
+        help_text="Specific date this payment covers"
+    )
     
     class Meta:
         db_table = 'payments'
         ordering = ['-payment_date']
+        indexes = [
+            models.Index(fields=['trader', 'payment_for_date']),
+            models.Index(fields=['trader', 'status']),
+            models.Index(fields=['payment_for_date']),
+        ]
+        unique_together = ['trader', 'payment_for_date']
     
     def __str__(self):
         return f"Payment {self.reference} - {self.trader.trader_id_code} - {self.amount} TZS"
-
-
-class DailyPaymentRecord(models.Model):
-    """Track each day's payment status for daily payment mode"""
     
-    declaration = models.ForeignKey('Declaration', on_delete=models.CASCADE, related_name='daily_payments')
-    payment_date = models.DateField()  # The day this payment is for
-    amount = models.DecimalField(max_digits=12, decimal_places=2)
-    status = models.CharField(max_length=20, choices=[
-        ('paid', 'Paid'),
-        ('pending', 'Pending'),
-        ('waived', 'Waived'),
-        ('overdue', 'Overdue'),
-    ], default='pending')
-    payment = models.ForeignKey(Payment, on_delete=models.SET_NULL, null=True, blank=True, related_name='daily_records')
-    paid_at = models.DateTimeField(null=True, blank=True)
-    
-    class Meta:
-        db_table = 'daily_payment_records'
-        unique_together = ['declaration', 'payment_date']
-        ordering = ['payment_date']
-    
-    def __str__(self):
-        return f"Day {self.payment_date} - {self.declaration.trader.trader_id_code} - {self.status}"
-
-
-class Declaration(models.Model):
-    """Monthly Declaration Model - Golden Rule applied automatically"""
-    
-    MONTHS = [
-        (1, 'January'), (2, 'February'), (3, 'March'), (4, 'April'),
-        (5, 'May'), (6, 'June'), (7, 'July'), (8, 'August'),
-        (9, 'September'), (10, 'October'), (11, 'November'), (12, 'December')
-    ]
-    
-    # UPDATED: More granular payment status for daily mode
-    PAYMENT_STATUS = [
-        ('pending', 'Pending - No payment made'),
-        ('partial', 'Partial - Some days paid (daily mode only)'),
-        ('completed', 'Completed - Fully paid'),
-        ('overdue', 'Overdue - Past deadline without full payment'),
-        ('exempted', 'Exempted - Overridden by authority'),
-    ]
-    
-    RULE_APPLIED = [
-        ('percentage', 'Percentage Rule'),
-        ('minimum', 'Minimum Rule')
-    ]
-    
-    trader = models.ForeignKey(TraderProfile, on_delete=models.CASCADE, related_name='declarations')
-    month = models.IntegerField(choices=MONTHS)
-    year = models.IntegerField()
-    days_in_month = models.IntegerField(default=30)
-    declared_sales = models.DecimalField(max_digits=12, decimal_places=2)
-    calculated_percentage = models.DecimalField(max_digits=12, decimal_places=2)
-    calculated_minimum = models.DecimalField(max_digits=12, decimal_places=2)
-    calculated_levy = models.DecimalField(max_digits=12, decimal_places=2)
-    rule_applied = models.CharField(max_length=10, choices=RULE_APPLIED, blank=True)
-    declared_date = models.DateField(auto_now_add=True)
-    payment_status = models.CharField(max_length=10, choices=PAYMENT_STATUS, default='pending')
-    penalty = models.DecimalField(max_digits=12, decimal_places=2, default=0)
-    penalty_reason = models.CharField(max_length=200, null=True, blank=True)
-    
-    # NEW: Daily payment tracking fields
-    daily_levy = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True, help_text="Daily amount = monthly_levy ÷ days_in_month")
-    days_paid = models.IntegerField(default=0, help_text="Number of days paid so far (for daily mode)")
-    total_paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text="Total amount paid so far")
-    
-    # Override fields
-    is_overridden = models.BooleanField(default=False)
-    override_reason = models.CharField(max_length=200, null=True, blank=True)
-    override_by = models.ForeignKey(AuthorityProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='overridden_declarations')
-    override_until = models.DateField(null=True, blank=True)
-    
-    class Meta:
-        db_table = 'declarations'
-        ordering = ['-year', '-month']
-        unique_together = ['trader', 'month', 'year']
-    
-    def __str__(self):
-        return f"Declaration {self.trader.trader_id_code} - {self.month}/{self.year} - {self.calculated_levy} TZS"
-    
-    def get_month_display(self):
-        return dict(self.MONTHS).get(self.month, str(self.month))
-    
-    def calculate_daily_levy(self):
-        """Calculate daily levy amount"""
-        if self.days_in_month > 0:
-            return self.calculated_levy / self.days_in_month
-        return 0
-    
-    def get_days_remaining(self):
-        """Get number of days remaining to pay"""
-        if self.trader.payment_mode == 'daily':
-            return self.days_in_month - self.days_paid
-        return 1 if self.payment_status == 'pending' else 0
-    
-    def get_amount_remaining(self):
-        """Get amount remaining to pay"""
-        if self.trader.payment_mode == 'daily':
-            daily = self.calculate_daily_levy()
-            return daily * (self.days_in_month - self.days_paid)
-        return self.calculated_levy - self.total_paid_amount
-    
-    def get_completion_percentage(self):
-        """Get completion percentage for progress bar"""
-        if self.trader.payment_mode == 'daily':
-            return (self.days_paid / self.days_in_month) * 100
-        return 100 if self.payment_status == 'completed' else 0
-    
-    def update_payment_status(self):
-        """Update payment status based on paid amount/days"""
-        if self.trader.payment_mode == 'daily':
-            if self.days_paid == 0:
-                self.payment_status = 'pending'
-            elif self.days_paid >= self.days_in_month:
-                self.payment_status = 'completed'
-            else:
-                self.payment_status = 'partial'
-        else:  # monthly mode
-            if self.total_paid_amount >= self.calculated_levy:
-                self.payment_status = 'completed'
-            elif self.total_paid_amount > 0:
-                self.payment_status = 'partial'
-            else:
-                self.payment_status = 'pending'
-        self.save(update_fields=['payment_status'])
-    
-    def mark_day_paid(self, day_number, payment_amount, payment_obj=None):
-        """Mark a specific day as paid (for daily mode)"""
-        if self.trader.payment_mode != 'daily':
-            return False, "Not in daily payment mode"
+    def complete(self):
+        """Mark payment as completed and update trader statistics"""
+        self.status = 'completed'
+        self.payment_date = timezone.now()
+        self.save()
         
-        # Calculate the date for this day
-        from datetime import date
-        payment_date = date(self.year, self.month, day_number)
-        
-        # Check if already paid
-        existing = DailyPaymentRecord.objects.filter(
-            declaration=self,
-            payment_date=payment_date
-        ).first()
-        
-        if existing and existing.status == 'paid':
-            return False, f"Day {day_number} already paid"
-        
-        # Create or update daily record
-        daily_record, created = DailyPaymentRecord.objects.update_or_create(
-            declaration=self,
-            payment_date=payment_date,
-            defaults={
-                'amount': payment_amount,
-                'status': 'paid',
-                'payment': payment_obj,
-                'paid_at': timezone.now()
-            }
+        # Update trader statistics
+        self.trader.total_days_paid += 1
+        self.trader.current_month_days_paid += 1
+        self.trader.last_payment_date = self.payment_for_date
+        self.trader.save()
+    
+    @classmethod
+    def has_paid_on_date(cls, trader, date):
+        """Check if trader has paid on a specific date"""
+        return cls.objects.filter(
+            trader=trader,
+            payment_for_date=date,
+            status='completed'
+        ).exists()
+    
+    @classmethod
+    def get_monthly_payments(cls, trader, year, month):
+        """Get all payments for a specific month"""
+        return cls.objects.filter(
+            trader=trader,
+            payment_for_date__year=year,
+            payment_for_date__month=month,
+            status='completed'
         )
-        
-        # Update days_paid count
-        self.days_paid = DailyPaymentRecord.objects.filter(
-            declaration=self,
-            status='paid'
-        ).count()
-        
-        # Update total paid amount
-        self.total_paid_amount += payment_amount
-        self.update_payment_status()
-        
-        return True, f"Day {day_number} marked as paid"
     
-    def get_daily_payment_summary(self):
-        """Get summary of daily payments"""
-        if self.trader.payment_mode != 'daily':
-            return None
-        
-        daily_records = self.daily_payments.all().order_by('payment_date')
-        summary = []
-        for day in range(1, self.days_in_month + 1):
-            record = daily_records.filter(payment_date__day=day).first()
-            summary.append({
-                'day': day,
-                'date': f"{self.year}-{self.month:02d}-{day:02d}",
-                'amount': float(self.calculate_daily_levy()),
-                'status': record.status if record else 'pending',
-                'paid_at': record.paid_at if record else None,
-                'receipt_number': record.payment.receipt_number if record and record.payment else None
-            })
-        return summary
+    @classmethod
+    def get_today_payments(cls, trader):
+        """Get today's payment for a trader"""
+        today = timezone.now().date()
+        return cls.objects.filter(
+            trader=trader,
+            payment_for_date=today,
+            status='completed'
+        ).first()
+    
+    def get_status_display(self):
+        status_map = {
+            'pending': 'Inasubiri',
+            'completed': 'Imekamilika',
+            'failed': 'Imeshindwa',
+            'refunded': 'Imerejeshwa'
+        }
+        return status_map.get(self.status, self.status)
 
+
+# ============================================
+# EXCUSE MODEL
+# ============================================
+
+class Excuse(models.Model):
+    """
+    Excuse Model - For traders who are excused from paying on specific days.
+    Used when trader has a valid reason for not paying.
+    """
+    
+    EXCUSE_TYPES = [
+        ('appeal_approved', 'Appeal Approved'),
+        ('appeal_auto_approved', 'Appeal Auto-Approved'),
+        ('system_override', 'System Override'),
+        ('sickness', 'Sickness'),
+        ('family_emergency', 'Family Emergency'),
+        ('travel', 'Travel'),
+        ('holiday', 'Holiday'),
+        ('bereavement', 'Bereavement'),
+        ('other', 'Other'),
+    ]
+    
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('auto_approved', 'Auto-Approved'),
+        ('rejected', 'Rejected'),
+    ]
+    
+    trader = models.ForeignKey(
+        TraderProfile,
+        on_delete=models.CASCADE,
+        related_name='excuses'
+    )
+    
+    # Link back to Appeal if created from an appeal
+    appeal = models.ForeignKey(
+        'engagement.Appeal',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='generated_excuses'
+    )
+    
+    excuse_date = models.DateField(help_text="Date for which the trader is excused")
+    excuse_type = models.CharField(max_length=30, choices=EXCUSE_TYPES, default='other')
+    reason = models.TextField(max_length=500, help_text="Reason for the excuse")
+    evidence = models.FileField(
+        upload_to='excuses/evidence/%Y/%m/%d/',
+        null=True,
+        blank=True
+    )
+    
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    
+    auto_approved = models.BooleanField(default=False)
+    auto_approval_reason = models.CharField(max_length=200, null=True, blank=True)
+    auto_approval_confidence = models.FloatField(null=True, blank=True)
+    
+    requested_at = models.DateTimeField(auto_now_add=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        AuthorityProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_excuses'
+    )
+    rejection_reason = models.TextField(blank=True, null=True)
+    
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    
+    class Meta:
+        db_table = 'trading_excuses'
+        ordering = ['-excuse_date']
+        unique_together = ['trader', 'excuse_date']
+        indexes = [
+            models.Index(fields=['trader', 'excuse_date']),
+            models.Index(fields=['trader', 'status']),
+            models.Index(fields=['excuse_date']),
+            models.Index(fields=['status']),
+        ]
+    
+    def __str__(self):
+        return f"Excuse {self.id} - {self.trader.trader_id_code} - {self.excuse_date}"
+    
+    def approve(self, reviewed_by=None):
+        """Approve the excuse"""
+        self.status = 'approved'
+        self.reviewed_at = timezone.now()
+        self.reviewed_by = reviewed_by
+        self.save()
+        
+        self.trader.total_days_excused += 1
+        self.trader.current_month_days_excused += 1
+        self.trader.save()
+        
+        Payment.objects.filter(
+            trader=self.trader,
+            payment_for_date=self.excuse_date,
+            status__in=['pending', 'failed']
+        ).delete()
+    
+    def auto_approve(self, reason, confidence=0.0):
+        """Auto-approve the excuse"""
+        self.status = 'auto_approved'
+        self.auto_approved = True
+        self.auto_approval_reason = reason
+        self.auto_approval_confidence = confidence
+        self.reviewed_at = timezone.now()
+        self.save()
+        
+        self.trader.total_days_excused += 1
+        self.trader.current_month_days_excused += 1
+        self.trader.save()
+        
+        Payment.objects.filter(
+            trader=self.trader,
+            payment_for_date=self.excuse_date,
+            status__in=['pending', 'failed']
+        ).delete()
+    
+    def reject(self, reviewed_by=None, rejection_reason=None):
+        """Reject the excuse"""
+        self.status = 'rejected'
+        self.reviewed_at = timezone.now()
+        self.reviewed_by = reviewed_by
+        self.rejection_reason = rejection_reason
+        self.save()
+    
+    def get_status_display(self):
+        status_map = {
+            'pending': 'Inasubiri',
+            'approved': 'Imeidhinishwa',
+            'auto_approved': 'Imeidhinishwa Kiotomatiki',
+            'rejected': 'Imekataliwa'
+        }
+        return status_map.get(self.status, self.status)
+    
+    def get_excuse_type_display(self):
+        type_map = {
+            'appeal_approved': 'Rufaa Imekubaliwa',
+            'appeal_auto_approved': 'Rufaa Imekubaliwa Kiotomatiki',
+            'system_override': 'Mfumo Umesamehe',
+            'sickness': 'Ugonjwa',
+            'family_emergency': 'Dharura ya Familia',
+            'travel': 'Safari',
+            'holiday': 'Sikukuu',
+            'bereavement': 'Msiba',
+            'other': 'Nyingine'
+        }
+        return type_map.get(self.excuse_type, self.excuse_type)
+    
+    def is_active(self):
+        return self.status in ['approved', 'auto_approved']
+
+
+# ============================================
+# DIGITAL RECEIPT MODEL - FIXED
+# ============================================
 
 class DigitalReceipt(models.Model):
     """Digital Receipt Model - Generated after successful payment"""
@@ -245,7 +297,6 @@ class DigitalReceipt(models.Model):
     
     PAYMENT_TYPES = [
         ('daily', 'Daily Levy'),
-        ('monthly', 'Monthly Levy'),
         ('penalty', 'Penalty'),
         ('overdue', 'Overdue Payment')
     ]
@@ -257,9 +308,19 @@ class DigitalReceipt(models.Model):
     ]
     
     receipt_number = models.CharField(max_length=50, unique=True, db_index=True)
-    trader = models.ForeignKey(TraderProfile, on_delete=models.CASCADE, related_name='receipts')
-    payment = models.OneToOneField(Payment, on_delete=models.CASCADE, related_name='receipt', null=True, blank=True)
-    daily_payment_record = models.OneToOneField(DailyPaymentRecord, on_delete=models.SET_NULL, null=True, blank=True, related_name='receipt')
+    trader = models.ForeignKey(
+        TraderProfile, 
+        on_delete=models.CASCADE, 
+        related_name='receipts'
+    )
+    # ✅ FIXED: Added null=True, blank=True
+    payment = models.OneToOneField(
+        Payment, 
+        on_delete=models.CASCADE, 
+        related_name='receipt',
+        null=True,          # ✅ ADDED
+        blank=True          # ✅ ADDED
+    )
     
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     payment_method = models.CharField(max_length=20, choices=PAYMENT_METHODS, default='levypesa')
@@ -276,9 +337,13 @@ class DigitalReceipt(models.Model):
     emailed = models.BooleanField(default=False)
     sms_sent = models.BooleanField(default=False)
     
-    # NEW: For daily receipts - which day this receipt covers
-    payment_date = models.DateField(null=True, blank=True, help_text="Date this payment covers (for daily mode)")
-    day_number = models.IntegerField(null=True, blank=True, help_text="Day of month (1-31)")
+    # ✅ FIXED: Added null=True, blank=True
+    payment_date = models.DateField(
+        null=True,          # ✅ ADDED
+        blank=True,         # ✅ ADDED
+        help_text="Date this receipt covers"
+    )
+    day_number = models.IntegerField(null=True, blank=True)
     
     class Meta:
         db_table = 'digital_receipts'
@@ -304,6 +369,10 @@ class DigitalReceipt(models.Model):
         return self.generated_at.strftime('%d %B %Y, %H:%M')
 
 
+# ============================================
+# TRANSACTION LOG MODEL
+# ============================================
+
 class TransactionLog(models.Model):
     """Transaction Log for Levypesa API calls"""
     
@@ -325,44 +394,11 @@ class TransactionLog(models.Model):
     class Meta:
         db_table = 'transaction_logs'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['transaction_id']),
+            models.Index(fields=['transaction_type']),
+        ]
     
     def __str__(self):
         return f"Log {self.transaction_id} - {self.transaction_type} - {self.status}"
-
-
-class PaymentSchedule(models.Model):
-    """Payment schedule for traders based on their payment mode"""
     
-    trader = models.OneToOneField(TraderProfile, on_delete=models.CASCADE, related_name='payment_schedule')
-    payment_mode = models.ForeignKey('core.PaymentMode', on_delete=models.PROTECT, related_name='schedules')
-    next_payment_due = models.DateField()
-    current_period_start = models.DateField()
-    current_period_end = models.DateField()
-    current_period_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
-    is_active = models.BooleanField(default=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        db_table = 'payment_schedules'
-    
-    def __str__(self):
-        return f"Schedule for {self.trader.trader_id_code} - {self.payment_mode.name}"
-
-
-class DeclarationHistory(models.Model):
-    """Track changes to declarations for audit purposes"""
-    
-    declaration = models.ForeignKey(Declaration, on_delete=models.CASCADE, related_name='history')
-    changed_by = models.ForeignKey(AuthorityProfile, on_delete=models.SET_NULL, null=True, related_name='declaration_changes')
-    field_name = models.CharField(max_length=50)
-    old_value = models.TextField(null=True, blank=True)
-    new_value = models.TextField(null=True, blank=True)
-    change_reason = models.TextField(blank=True)
-    changed_at = models.DateTimeField(auto_now_add=True)
-    
-    class Meta:
-        db_table = 'declaration_history'
-        ordering = ['-changed_at']
-    
-    def __str__(self):
-        return f"Change on {self.declaration.id} - {self.field_name} by {self.changed_by}"

@@ -1,65 +1,80 @@
+# apps/ussd/views.py - COMPLETE FIXED VERSION
+# PURE FIXED LEVY SYSTEM - NO DECLARATION
+
+import json
+import re
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from rest_framework import status
-from django.views.decorators.csrf import csrf_exempt
-from django.utils.decorators import method_decorator
+from django.utils import timezone
+from django.db.models import Sum
 
-from .services import USSDSessionService, USSDMenuService
-from .menu import MAIN_MENU_UNAUTH
+from apps.core.models import TraderProfile, User
+
+# ✅ FIXED: Declaration na DailyPaymentRecord zimeondolewa
+from apps.trading.models import Payment
+
+from .services import USSDService
 
 
-@method_decorator(csrf_exempt, name='dispatch')
-class USSDCallbackView(APIView):
+class USSDView(APIView):
     """
-    USSD Callback endpoint for Africa's Talking USSD gateway
+    USSD View - Handles USSD requests from Africa's Talking
+    POST /api/v1/ussd/session/
+    """
+    permission_classes = [AllowAny]
+    
+    def post(self, request):
+        # Get USSD parameters
+        session_id = request.data.get('sessionId')
+        service_code = request.data.get('serviceCode')
+        phone_number = request.data.get('phoneNumber')
+        text = request.data.get('text', '')
+        
+        # Log USSD request
+        print(f"[USSD] Session: {session_id}")
+        print(f"[USSD] Phone: {phone_number}")
+        print(f"[USSD] Text: {text}")
+        
+        # Process USSD session
+        response = USSDService.process_session(
+            session_id=session_id,
+            phone_number=phone_number,
+            text=text
+        )
+        
+        return Response(response, status=status.HTTP_200_OK)
+
+
+class USSDPaymentCallbackView(APIView):
+    """
+    USSD Payment Callback - Handle payments from USSD
     POST /api/v1/ussd/callback/
     """
     permission_classes = [AllowAny]
     
     def post(self, request):
-        # Get USSD parameters from Africa's Talking
-        session_id = request.data.get('sessionId')
+        # Get payment data
         phone_number = request.data.get('phoneNumber')
-        user_input = request.data.get('text', '').strip()
+        amount = request.data.get('amount')
+        reference = request.data.get('reference')
+        status_from_ussd = request.data.get('status')
+        payment_for_date = request.data.get('payment_for_date')
         
-        print(f"\n=== USSD REQUEST ===")
-        print(f"Session ID: {session_id}")
-        print(f"Phone Number: {phone_number}")
-        print(f"User Input: '{user_input}'")
-        print(f"==================")
+        print(f"[USSD Payment] Phone: {phone_number}")
+        print(f"[USSD Payment] Amount: {amount}")
+        print(f"[USSD Payment] Reference: {reference}")
+        print(f"[USSD Payment] Status: {status_from_ussd}")
+        print(f"[USSD Payment] Date: {payment_for_date}")
         
-        # Get or create session
-        session = USSDSessionService.get_or_create_session(session_id, phone_number)
-        
-        # Process user input
-        if user_input == '':
-            # First request - show welcome menu
-            response_text, is_end = USSDMenuService.get_menu_text('welcome', session, MAIN_MENU_UNAUTH)
-        else:
-            # Process the input
-            response_text, is_end = USSDMenuService.process_input(session, user_input, MAIN_MENU_UNAUTH)
-        
-        # Log the request and response
-        USSDSessionService.log_request(
-            session_id=session_id,
+        # Process payment
+        result = USSDService.process_payment_callback(
             phone_number=phone_number,
-            request_text=user_input,
-            response_text=response_text,
-            user_id=session.user_id
+            amount=amount,
+            reference=reference,
+            status=status_from_ussd,
+            payment_for_date=payment_for_date
         )
         
-        # Format response for Africa's Talking
-        # CON: Continue session (user can reply)
-        # END: End session
-        response_type = 'END' if is_end else 'CON'
-        
-        # Africa's Talking expects: CON or END followed by space then message
-        full_response = f"{response_type} {response_text}"
-        
-        print(f"Response Type: {response_type}")
-        print(f"Response Text: {response_text[:100]}...")
-        print(f"==================")
-        
-        # Return response as plain text (Africa's Talking expects text/plain)
-        return Response(full_response, content_type='text/plain', status=status.HTTP_200_OK)
+        return Response(result, status=status.HTTP_200_OK)

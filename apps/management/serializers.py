@@ -1,22 +1,27 @@
+# apps/management/serializers.py - COMPLETE UPDATED VERSION
+
 from rest_framework import serializers
 from .models import (
     AuditLog, EnforcementList, TraderOverride, SavedReport,
     SystemMetric, NotificationLog, StaffPerformance, SystemAlert,
-    Gateway, GatewayLog, SystemSetting, SystemSettingHistory  # ✅ ADDED SystemSetting models
+    Gateway, GatewayLog, SystemSetting, SystemSettingHistory
 )
 from apps.core.models import User, TraderProfile, AuthorityProfile
+# At the top of the file, add/verify this import
+from apps.management.models import Gateway  # or from .models import Gateway
 
 
 # ============================================================================
-# AUDIT LOG SERIALIZERS
+# AUDIT LOG SERIALIZERS - UPDATED
 # ============================================================================
 
 class AuditLogSerializer(serializers.ModelSerializer):
-    """Serializer for audit logs"""
+    """Serializer for audit logs - UPDATED with success field"""
     username = serializers.CharField(source='user.username', read_only=True, allow_null=True)
     user_full_name = serializers.CharField(source='user.full_name', read_only=True, allow_null=True)
     action_type_display = serializers.CharField(source='get_action_type_display', read_only=True)
     formatted_created_at = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
     
     class Meta:
         model = AuditLog
@@ -24,12 +29,18 @@ class AuditLogSerializer(serializers.ModelSerializer):
             'id', 'user', 'username', 'user_full_name', 'user_type',
             'action_type', 'action_type_display', 'description', 'details',
             'ip_address', 'user_agent', 'affected_entity', 'affected_id',
+            'success', 'error_message', 'status',
             'created_at', 'formatted_created_at'
         ]
         read_only_fields = ['id', 'created_at']
     
     def get_formatted_created_at(self, obj):
         return obj.created_at.strftime("%d %B %Y, %H:%M:%S")
+    
+    def get_status(self, obj):
+        if obj.success:
+            return "✅ Success"
+        return "❌ Failed"
 
 
 # ============================================================================
@@ -107,11 +118,11 @@ class EnforcementListCreateSerializer(serializers.Serializer):
 
 
 # ============================================================================
-# TRADER OVERRIDE SERIALIZERS
+# TRADER OVERRIDE SERIALIZERS - UPDATED
 # ============================================================================
 
 class TraderOverrideSerializer(serializers.ModelSerializer):
-    """Serializer for trader overrides"""
+    """Serializer for trader overrides - UPDATED with new types"""
     trader_id = serializers.CharField(source='trader.trader_id_code', read_only=True)
     trader_name = serializers.CharField(source='trader.user.full_name', read_only=True)
     changed_by_name = serializers.CharField(source='changed_by.user.full_name', read_only=True)
@@ -142,9 +153,15 @@ class TraderOverrideSerializer(serializers.ModelSerializer):
 
 
 class TraderOverrideCreateSerializer(serializers.Serializer):
-    """Serializer for creating trader override"""
+    """
+    Serializer for creating trader override.
+    UPDATED: Added 'excuse' and 'restore' to override types.
+    """
     trader_id = serializers.IntegerField()
-    override_type = serializers.ChoiceField(choices=['payment_mode', 'category', 'status', 'estimated_sales', 'location', 'penalty', 'declaration'])
+    override_type = serializers.ChoiceField(choices=[
+        'payment_mode', 'category', 'status', 'estimated_sales', 
+        'location', 'penalty', 'declaration', 'excuse', 'restore'
+    ])
     new_value = serializers.CharField(max_length=500)
     reason = serializers.CharField(max_length=500)
     effective_from = serializers.DateField(required=False, allow_null=True)
@@ -209,7 +226,8 @@ class SavedReportCreateSerializer(serializers.Serializer):
     """Serializer for creating saved report"""
     name = serializers.CharField(max_length=200)
     report_type = serializers.ChoiceField(choices=[
-        'daily', 'weekly', 'monthly', 'yearly', 'revenue', 'compliance', 'trader', 'payment', 'declaration', 'custom'
+        'daily', 'weekly', 'monthly', 'yearly', 'revenue', 'compliance', 
+        'trader', 'payment', 'declaration', 'custom'
     ])
     parameters = serializers.JSONField(default=dict)
     file_format = serializers.ChoiceField(choices=['pdf', 'excel', 'csv', 'json'], default='pdf')
@@ -222,7 +240,8 @@ class SavedReportCreateSerializer(serializers.Serializer):
 class ReportGenerateSerializer(serializers.Serializer):
     """Serializer for generating report on demand"""
     report_type = serializers.ChoiceField(choices=[
-        'daily', 'weekly', 'monthly', 'yearly', 'revenue', 'compliance', 'trader', 'payment', 'declaration'
+        'daily', 'weekly', 'monthly', 'yearly', 'revenue', 'compliance', 
+        'trader', 'payment', 'declaration'
     ])
     start_date = serializers.DateField()
     end_date = serializers.DateField()
@@ -255,7 +274,8 @@ class SystemMetricSerializer(serializers.ModelSerializer):
 class SystemMetricCreateSerializer(serializers.Serializer):
     """Serializer for creating system metric"""
     metric_type = serializers.ChoiceField(choices=[
-        'api_calls', 'response_time', 'error_rate', 'active_users', 'daily_revenue', 'daily_registrations'
+        'api_calls', 'response_time', 'error_rate', 'active_users', 
+        'daily_revenue', 'daily_registrations'
     ])
     value = serializers.DecimalField(max_digits=20, decimal_places=2)
     metadata = serializers.JSONField(required=False, default=dict)
@@ -403,7 +423,7 @@ class SystemAlertAcknowledgeSerializer(serializers.Serializer):
 
 
 # ============================================================================
-# GATEWAY SERIALIZERS
+# GATEWAY SERIALIZERS - CORRECTED
 # ============================================================================
 
 class GatewayConfigSerializer(serializers.Serializer):
@@ -452,12 +472,36 @@ class GatewaySerializer(serializers.ModelSerializer):
         return obj.updated_at.strftime("%d %B %Y, %H:%M:%S")
 
 
+# ✅ CORRECTED: Using explicit choices instead of Gateway.GATEWAY_TYPES
 class GatewayCreateSerializer(serializers.Serializer):
     """Serializer for creating new gateway"""
     name = serializers.CharField(max_length=100)
     code = serializers.CharField(max_length=50)
-    gateway_type = serializers.ChoiceField(choices=Gateway.GATEWAY_TYPES, default='payment')
-    provider = serializers.ChoiceField(choices=Gateway.PROVIDER_CHOICES, default='custom')
+    gateway_type = serializers.ChoiceField(
+        choices=[
+            ('payment', 'Payment Gateway'),
+            ('sms', 'SMS Gateway'),
+            ('email', 'Email Gateway'),
+            ('ussd', 'USSD Gateway')
+        ],
+        default='payment'
+    )
+    provider = serializers.ChoiceField(
+        choices=[
+            ('levypesa', 'Levypesa'),
+            ('tigo_pesa', 'Tigo Pesa'),
+            ('mpesa', 'M-Pesa'),
+            ('airtel_money', 'Airtel Money'),
+            ('halopesa', 'HaloPesa'),
+            ('azampesa', 'AzamPesa'),
+            ('africastalking', "Africa's Talking"),
+            ('twilio', 'Twilio'),
+            ('infobip', 'Infobip'),
+            ('smtp', 'SMTP'),
+            ('custom', 'Custom Gateway')
+        ],
+        default='custom'
+    )
     config = GatewayConfigSerializer(required=False, default=dict)
     
     def validate_code(self, value):
@@ -540,7 +584,7 @@ class GatewayConnectionTestResultSerializer(serializers.Serializer):
 
 
 # ============================================================================
-# SYSTEM SETTING SERIALIZERS (NEW)
+# SYSTEM SETTING SERIALIZERS
 # ============================================================================
 
 class SystemSettingSerializer(serializers.ModelSerializer):
@@ -563,7 +607,6 @@ class SystemSettingSerializer(serializers.ModelSerializer):
         return obj.updated_at.strftime("%d %B %Y, %H:%M:%S")
     
     def to_representation(self, instance):
-        """Convert value to proper type for display"""
         data = super().to_representation(instance)
         data['value'] = instance.get_value()
         return data
@@ -575,7 +618,6 @@ class SystemSettingUpdateSerializer(serializers.Serializer):
     is_active = serializers.BooleanField(required=False)
     
     def validate_value(self, value):
-        # Value validation can be added here based on setting type
         return value
 
 

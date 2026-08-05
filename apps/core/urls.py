@@ -1,4 +1,4 @@
-# apps/core/urls.py
+# apps/core/urls.py - COMPLETE FIXED WITH CORRECT ORDER
 
 from django.urls import path
 from . import views
@@ -14,6 +14,7 @@ urlpatterns = [
     path('auth/forgot-pin/', views.ForgotPinView.as_view(), name='forgot-pin'),
     path('auth/reset-pin/', views.ResetPinView.as_view(), name='reset-pin'),
     path('auth/logout/', views.LogoutView.as_view(), name='logout'),
+    path('auth/change-password/', views.ChangePasswordView.as_view(), name='change-password'),
 
     # Admin Login
     path('admin/auth/login/', views.AdminLoginView.as_view(), name='admin-login'),
@@ -30,15 +31,6 @@ urlpatterns = [
     path('trader/change-pin/', views.ChangePinView.as_view(), name='change-pin'),
     path('trader/id-card/', views.GetIDCardView.as_view(), name='get-id-card'),
     path('trader/id-card/generate/', views.GenerateIDCardView.as_view(), name='generate-id-card'),
-    
-    # =========================
-    # NOTIFICATIONS
-    # =========================
-    path('trader/notifications/', views.NotificationListView.as_view(), name='notifications'),
-    path('trader/notifications/unread/', views.UnreadNotificationCountView.as_view(), name='unread-count'),
-    path('trader/notifications/<int:notification_id>/read/', views.MarkNotificationReadView.as_view(), name='mark-read'),
-    path('trader/notifications/mark-all-read/', views.MarkAllNotificationsReadView.as_view(), name='mark-all-read'),
-    path('trader/notifications/delete-read/', views.DeleteAllReadNotificationsView.as_view(), name='delete-read'),
     
     # =========================
     # ADMIN - STAFF MANAGEMENT
@@ -60,36 +52,18 @@ urlpatterns = [
     path('authority/traders/<int:trader_id>/upload-photo/', views.AuthorityTraderUploadPhotoView.as_view(), name='authority-traders-upload-photo'),
     
     # =========================
-    # AUTHORITY - TASKS
-    # =========================
-    path('authority/tasks/my/', views.MyTasksView.as_view(), name='my-tasks'),
-    path('authority/tasks/create/', views.TaskCreateView.as_view(), name='task-create'),
-    path('authority/tasks/<int:task_id>/status/', views.UpdateTaskStatusView.as_view(), name='task-status'),
-    
-    # =========================
-    # AUTHORITY - MESSAGES
-    # =========================
-    path('authority/messages/inbox/', views.InboxView.as_view(), name='inbox'),
-    path('authority/messages/send/', views.SendMessageView.as_view(), name='send-message'),
-    path('authority/messages/<int:message_id>/read/', views.MarkMessageReadView.as_view(), name='mark-read'),
-
-    # ============================================
     # TRADER LOCATION TRACKING
-    # ============================================
+    # =========================
     path('trader/location/update/', views.TraderUpdateLocationView.as_view(), name='trader-location-update'),
     path('authority/traders/locations/', views.AuthorityTradersLocationsView.as_view(), name='authority-traders-locations'),
     path('authority/traders/locations/history/', views.AuthorityTraderLocationHistoryView.as_view(), name='authority-traders-locations-history'),
     
-    
     # =========================
-    # AUTHORITY - ACTIVITIES
+    # AUTHORITY - ID CARD MANAGEMENT (P013)
     # =========================
-    path('authority/activities/', views.StaffActivityFeedView.as_view(), name='activity-feed'),
-    
-    # =========================
-    # AUTHORITY - ZONES (Read Only)
-    # =========================
-    path('authority/zones/', views.AuthorityZoneListView.as_view(), name='authority-zone-list'),
+    path('authority/traders/<int:trader_id>/id-card/', views.AuthorityGetIDCardView.as_view(), name='authority-get-id-card'),
+    path('authority/traders/<int:trader_id>/id-card/generate/', views.AuthorityGenerateIDCardView.as_view(), name='authority-generate-id-card'),
+    path('authority/traders/<int:trader_id>/id-card/pdf/', views.AuthorityDownloadIDCardPDFView.as_view(), name='authority-download-id-card-pdf'),
     
     # =========================
     # ADMIN - ZONE MANAGEMENT (Full CRUD)
@@ -104,9 +78,27 @@ urlpatterns = [
     path('admin/zones/statistics/', views.AdminZoneStatisticsView.as_view(), name='admin-zone-statistics'),
     
     # =========================
-    # AUTHORITY - SCAN VERIFY
+    # AUTHORITY - SCAN VERIFY (P001) - ORDER NI MUHIMU! ✅
     # =========================
-    path('authority/scan-verify/<str:trader_id>/', views.AuthorityScanVerifyView.as_view(), name='authority-scan-verify'),
+    
+    # ✅ MWANZO: Pattern zisizo na trader_id (upload, base64)
+    path('authority/scan-verify/upload/', 
+         views.AuthorityScanVerifyView.as_view(), 
+         name='authority-scan-verify-upload'),
+    
+    path('authority/scan-verify/base64/', 
+         views.AuthorityScanVerifyBase64View.as_view(), 
+         name='authority-scan-verify-base64'),
+    
+    # ✅ MWISHO: Pattern yenye trader_id (manual entry)
+    path('authority/scan-verify/<str:trader_id>/', 
+         views.AuthorityScanVerifyView.as_view(), 
+         name='authority-scan-verify'),
+    
+    # =========================
+    # AUTHORITY - ZONES (Read Only)
+    # =========================
+    path('authority/zones/', views.AuthorityZoneListView.as_view(), name='authority-zone-list'),
     
     # =========================
     # AUTHORITY SETTINGS - LEVY CATEGORIES (P003)
@@ -128,9 +120,21 @@ urlpatterns = [
     path('authority/settings/payment-modes/', views.PaymentModeListView.as_view(), name='payment-modes-list'),
     path('authority/settings/payment-modes/create/', views.PaymentModeCreateView.as_view(), name='payment-modes-create'),
     path('authority/settings/payment-modes/<int:mode_id>/', views.PaymentModeDetailView.as_view(), name='payment-modes-detail'),
-    
+
     # =========================
-    # AUTHORITY SETTINGS - DECLARATION (P003)
+    # AUTHORITY PROFILE
     # =========================
-    path('authority/settings/declaration/', views.DeclarationSettingsView.as_view(), name='declaration-settings'),
+    path('authority/profile/', views.AuthorityProfileView.as_view(), name='authority-profile'),
+    path('authority/profile/photo/', views.AuthorityProfilePhotoView.as_view(), name='authority-profile-photo'),
+
+    # =========================
+    # ADMIN PROFILE
+    # =========================
+    path('admin/profile/', views.AdminProfileView.as_view(), name='admin-profile'),
+    path('admin/profile/photo/', views.AdminProfilePhotoView.as_view(), name='admin-profile-photo'),
+
+    # =========================
+    # AUTHORITY STAFF PROFILE (View other staff)
+    # =========================
+    path('authority/staff/<int:staff_id>/profile/', views.AuthorityStaffProfileView.as_view(), name='authority-staff-profile'),
 ]

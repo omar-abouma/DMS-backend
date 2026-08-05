@@ -1,6 +1,12 @@
+# apps/ussd/urls.py
+
 from django.urls import path
 from . import views
 
 urlpatterns = [
-    path('ussd/callback/', views.USSDCallbackView.as_view(), name='ussd-callback'),
+    # USSD Callback - Africa's Talking
+    path('ussd/callback/', views.USSDPaymentCallbackView.as_view(), name='ussd-callback'),
+    
+    # USSD Session
+    path('ussd/session/', views.USSDView.as_view(), name='ussd-session'),
 ]
