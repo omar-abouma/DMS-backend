@@ -1,4 +1,4 @@
-# apps/management/views.py - COMPLETE FIXED VERSION
+# apps/management/views.py - COMPLETE WITH BUSINESS SUPPORT
 
 import csv
 from collections import defaultdict
@@ -11,9 +11,9 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 
-from apps.core.models import AuthorityProfile, TraderProfile, User
+from apps.core.models import AuthorityProfile, TraderProfile, User, TraderBusiness
 from apps.core.permissions import IsAuthority, IsAdmin, HasPermission
-from apps.core.services import NotificationService  # ✅ CORRECT
+from apps.core.services import NotificationService
 
 from apps.trading.models import Payment
 from apps.engagement.models import Appeal
@@ -42,7 +42,163 @@ from .services import (
 
 
 # ============================================================================
-# AUTHORITY DASHBOARD
+# HELPER FUNCTIONS - BUSINESS SUPPORT
+# ============================================================================
+
+def get_trader_business_stats(trader):
+    """
+    Get comprehensive business statistics for a trader.
+    
+    Args:
+        trader: TraderProfile instance
+    
+    Returns:
+        dict: Business statistics including per-business breakdown
+    """
+    businesses = trader.get_active_businesses()
+    
+    if not businesses.exists():
+        return {
+            'business_count': 0,
+            'total_daily_levy': 0,
+            'total_monthly_levy': 0,
+            'businesses': [],
+            'total_days_paid': 0,
+            'total_days_excused': 0,
+            'last_payment_date': None
+        }
+    
+    total_daily = 0
+    total_monthly = 0
+    total_paid = 0
+    total_excused = 0
+    last_payment = None
+    
+    business_list = []
+    for business in businesses:
+        total_daily += float(business.fixed_daily_levy)
+        total_monthly += float(business.fixed_monthly_levy)
+        total_paid += business.total_days_paid
+        total_excused += business.total_days_excused
+        
+        if business.last_payment_date and (last_payment is None or business.last_payment_date > last_payment):
+            last_payment = business.last_payment_date
+        
+        business_list.append({
+            'id': business.id,
+            'name': business.business_name,
+            'business_type': business.business_type,
+            'business_type_display': business.get_business_type_display(),
+            'category': business.category,
+            'category_display': business.get_category_display(),
+            'daily_levy': float(business.fixed_daily_levy),
+            'monthly_levy': float(business.fixed_monthly_levy),
+            'status': business.status,
+            'status_display': business.get_status_display(),
+            'days_paid': business.total_days_paid,
+            'days_excused': business.total_days_excused,
+            'last_payment_date': business.last_payment_date,
+            'is_primary': business.is_primary,
+            'location': business.location,
+            'assigned_zone': business.assigned_zone,
+            'estimated_sales': float(business.estimated_sales) if business.estimated_sales else 0,
+            'payment_mode': business.payment_mode,
+        })
+    
+    return {
+        'business_count': len(business_list),
+        'total_daily_levy': total_daily,
+        'total_monthly_levy': total_monthly,
+        'businesses': business_list,
+        'total_days_paid': total_paid,
+        'total_days_excused': total_excused,
+        'last_payment_date': last_payment
+    }
+
+
+def calculate_trader_overdue_businesses(trader, today):
+    """
+    Calculate overdue days and dues for a trader's businesses.
+    
+    Args:
+        trader: TraderProfile instance
+        today: date object for calculation
+    
+    Returns:
+        dict: Overdue calculations
+    """
+    businesses = trader.get_active_businesses()
+    total_overdue = 0
+    total_due = 0
+    total_penalty = 0
+    max_overdue = 0
+    overdue_businesses = []
+    
+    for business in businesses:
+        if business.last_payment_date:
+            overdue_days = (today - business.last_payment_date).days
+        else:
+            overdue_days = 30
+        
+        daily_levy = float(business.fixed_daily_levy)
+        penalty = 0
+        if overdue_days > 3:
+            penalty = (daily_levy * 0.1) * (overdue_days - 3)
+        
+        due = (overdue_days * daily_levy) + penalty
+        
+        total_overdue += overdue_days
+        total_due += due
+        total_penalty += penalty
+        
+        if overdue_days > max_overdue:
+            max_overdue = overdue_days
+        
+        overdue_businesses.append({
+            'id': business.id,
+            'name': business.business_name,
+            'overdue_days': overdue_days,
+            'daily_levy': daily_levy,
+            'penalty': round(penalty, 2),
+            'total_due': round(due, 2)
+        })
+    
+    return {
+        'total_overdue_days': total_overdue,
+        'total_due': round(total_due, 2),
+        'total_penalty': round(total_penalty, 2),
+        'max_overdue_days': max_overdue,
+        'business_count': businesses.count(),
+        'overdue_businesses': overdue_businesses
+    }
+
+
+def get_trader_priority(trader, today):
+    """
+    Get priority level for a trader based on overdue days.
+    
+    Args:
+        trader: TraderProfile instance
+        today: date object
+    
+    Returns:
+        str: priority level (critical, high, medium, low)
+    """
+    overdue_info = calculate_trader_overdue_businesses(trader, today)
+    max_overdue = overdue_info['max_overdue_days']
+    
+    if max_overdue > 30:
+        return 'critical'
+    elif max_overdue > 15:
+        return 'high'
+    elif max_overdue > 7:
+        return 'medium'
+    else:
+        return 'low'
+
+
+# ============================================================================
+# AUTHORITY DASHBOARD - UPDATED WITH BUSINESS SUPPORT
 # ============================================================================
 
 class AuthorityDashboardView(APIView):
@@ -59,12 +215,102 @@ class AuthorityDashboardView(APIView):
             }, status=status.HTTP_403_FORBIDDEN)
         
         zone_filter = staff.assigned_zone if not staff.has_permission('P018') else None
-        stats = AuthorityService.get_dashboard_stats(staff, zone_filter)
+        stats = self._get_business_dashboard_stats(staff, zone_filter)
         
         return Response({
             'success': True,
             'data': stats
         }, status=status.HTTP_200_OK)
+    
+    def _get_business_dashboard_stats(self, staff, zone_filter=None):
+        """Get dashboard statistics with business support"""
+        today = timezone.now().date()
+        month_start = today.replace(day=1)
+        
+        # Get traders in zone
+        trader_qs = TraderProfile.objects.all()
+        if zone_filter:
+            trader_qs = trader_qs.filter(assigned_zone=zone_filter)
+        
+        total_traders = trader_qs.count()
+        active_traders = trader_qs.filter(status='active').count()
+        
+        # ============================================
+        # BUSINESS-LEVEL STATISTICS
+        # ============================================
+        business_qs = TraderBusiness.objects.filter(status='active')
+        if zone_filter:
+            business_qs = business_qs.filter(assigned_zone=zone_filter)
+        
+        total_businesses = business_qs.count()
+        
+        # Today's collections (per business)
+        today_collections = Payment.objects.filter(
+            status='completed',
+            payment_for_date=today
+        )
+        if zone_filter:
+            today_collections = today_collections.filter(trader__assigned_zone=zone_filter)
+        today_total = today_collections.aggregate(total=Sum('amount'))['total'] or 0
+        
+        # Monthly collections (per business)
+        monthly_collections = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=month_start,
+            payment_for_date__lte=today
+        )
+        if zone_filter:
+            monthly_collections = monthly_collections.filter(trader__assigned_zone=zone_filter)
+        monthly_total = monthly_collections.aggregate(total=Sum('amount'))['total'] or 0
+        
+        # ============================================
+        # NON-COMPLIANT BUSINESSES (not paid in 3 days)
+        # ============================================
+        overdue_cutoff = today - timedelta(days=3)
+        
+        # Get businesses that have been paid in last 3 days
+        paid_business_ids = Payment.objects.filter(
+            status='completed',
+            payment_for_date__gte=overdue_cutoff
+        ).values_list('business_id', flat=True).distinct()
+        
+        # Non-compliant businesses
+        non_compliant_businesses = business_qs.exclude(id__in=paid_business_ids)
+        non_compliant_count = non_compliant_businesses.count()
+        
+        # ============================================
+        # CATEGORY DISTRIBUTION (Per Business)
+        # ============================================
+        category_distribution = business_qs.values('category').annotate(
+            count=Count('id')
+        )
+        
+        # ============================================
+        # PENDING APPEALS
+        # ============================================
+        pending_appeals = Appeal.objects.filter(status='pending')
+        if zone_filter:
+            pending_appeals = pending_appeals.filter(trader__assigned_zone=zone_filter)
+        pending_appeals_count = pending_appeals.count()
+        
+        # ============================================
+        # BUSINESS TYPE DISTRIBUTION
+        # ============================================
+        business_type_distribution = business_qs.values('business_type').annotate(
+            count=Count('id')
+        )
+        
+        return {
+            'total_traders': total_traders,
+            'active_traders': active_traders,
+            'total_businesses': total_businesses,
+            'today_collections': float(today_total),
+            'monthly_collections': float(monthly_total),
+            'non_compliant_businesses': non_compliant_count,
+            'pending_appeals': pending_appeals_count,
+            'category_distribution': list(category_distribution),
+            'business_type_distribution': list(business_type_distribution)
+        }
 
 
 # ============================================================================
@@ -907,9 +1153,8 @@ class AuditLogListView(APIView):
 
 
 # ============================================================================
-# ENFORCEMENT LIST VIEWS - COMPLETE UPDATED VERSION
+# ENFORCEMENT LIST VIEWS - UPDATED WITH BUSINESS SUPPORT
 # ============================================================================
-
 
 class EnforcementListView(APIView):
     """
@@ -996,37 +1241,34 @@ class EnforcementListView(APIView):
             total_due_amount = 0
             total_penalty = 0
             
+            today = timezone.now().date()
+            
             for trader in traders:
-                if trader.last_payment_date:
-                    overdue_days = (timezone.now().date() - trader.last_payment_date).days
-                else:
-                    if trader.registration_date:
-                        overdue_days = (timezone.now().date() - trader.registration_date).days
-                    else:
-                        overdue_days = 30
+                # Get business stats
+                business_stats = get_trader_business_stats(trader)
+                total_levy = business_stats['total_daily_levy']
                 
-                daily_levy = float(trader.fixed_daily_levy)
-                penalty = 0
-                if overdue_days > 3:
-                    penalty = (daily_levy * 0.1) * (overdue_days - 3)
+                # Get overdue calculation
+                overdue_info = calculate_trader_overdue_businesses(trader, today)
+                overdue_days = overdue_info['max_overdue_days']
                 
-                total_due = (overdue_days * daily_levy) + penalty
+                total_overdue_days += overdue_info['total_overdue_days']
+                total_due_amount += overdue_info['total_due']
+                total_penalty += overdue_info['total_penalty']
                 
-                total_overdue_days += overdue_days
-                total_due_amount += total_due
-                total_penalty += penalty
+                # Last payment across all businesses
+                last_payment_date = business_stats['last_payment_date']
                 
-                last_payment = Payment.objects.filter(
-                    trader=trader,
-                    status='completed'
-                ).order_by('-payment_for_date').first()
-                
+                # Get reminder count
                 reminder_count = NotificationLog.objects.filter(
                     recipient_type='trader',
                     recipient_id=trader.id,
                     channel__in=['sms', 'email'],
                     subject__icontains='reminder'
                 ).count()
+                
+                # Get priority
+                priority = get_trader_priority(trader, today)
                 
                 trader_data.append({
                     'id': trader.id,
@@ -1037,31 +1279,29 @@ class EnforcementListView(APIView):
                     'location': trader.location,
                     'assigned_zone': trader.assigned_zone,
                     'status': trader.status,
-                    'fixed_daily_levy': daily_levy,
+                    'total_daily_levy': total_levy,
+                    'business_count': business_stats['business_count'],
+                    'businesses': business_stats['businesses'],
                     'overdue_days': overdue_days,
-                    'penalty': round(penalty, 2),
-                    'total_due': round(total_due, 2),
-                    'last_payment_date': last_payment.payment_for_date if last_payment else None,
+                    'total_overdue_days': overdue_info['total_overdue_days'],
+                    'penalty': overdue_info['total_penalty'],
+                    'total_due': overdue_info['total_due'],
+                    'last_payment_date': last_payment_date,
                     'reminder_count': reminder_count,
-                    'payment_compliance': round((trader.total_days_paid / max(trader.total_days_paid + trader.total_days_excused, 1)) * 100, 1)
+                    'priority': priority,
+                    'priority_display': dict(EnforcementList.PRIORITY).get(priority, 'Low'),
+                    'payment_compliance': round((business_stats['total_days_paid'] / max(business_stats['total_days_paid'] + business_stats['total_days_excused'], 1)) * 100, 1)
                 })
             
+            # Determine list priority based on highest trader priority
             priority_levels = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
             max_priority = 'low'
             max_score = 0
             for trader in trader_data:
-                if trader['overdue_days'] > 30:
-                    trader_priority = 'critical'
-                elif trader['overdue_days'] > 15:
-                    trader_priority = 'high'
-                elif trader['overdue_days'] > 7:
-                    trader_priority = 'medium'
-                else:
-                    trader_priority = 'low'
-                score = priority_levels.get(trader_priority, 0)
+                score = priority_levels.get(trader.get('priority', 'low'), 0)
                 if score > max_score:
                     max_score = score
-                    max_priority = trader_priority
+                    max_priority = trader.get('priority', 'low')
             
             list_data.append({
                 'id': enforcement_list.id,
@@ -1118,33 +1358,19 @@ class EnforcementListView(APIView):
         total_penalty = 0
         
         for trader in all_traders:
-            if trader.last_payment_date:
-                days = (today - trader.last_payment_date).days
-            else:
-                days = 30
-            total_overdue += days
+            overdue_info = calculate_trader_overdue_businesses(trader, today)
+            total_overdue += overdue_info['total_overdue_days']
+            total_due += overdue_info['total_due']
+            total_penalty += overdue_info['total_penalty']
             
-            if days > 30:
-                priority_counts['critical'] += 1
-            elif days > 15:
-                priority_counts['high'] += 1
-            elif days > 7:
-                priority_counts['medium'] += 1
-            else:
-                priority_counts['low'] += 1
+            priority = get_trader_priority(trader, today)
+            priority_counts[priority] += 1
             
             if trader.assigned_zone:
                 zone_counts[trader.assigned_zone] += 1
             
             if trader.category:
                 category_counts[trader.category] += 1
-            
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if days > 3:
-                penalty = (daily_levy * 0.1) * (days - 3)
-            total_due += (days * daily_levy) + penalty
-            total_penalty += penalty
         
         status_counts = lists.values('status').annotate(count=Count('id'))
         status_distribution = {item['status']: item['count'] for item in status_counts}
@@ -1237,15 +1463,26 @@ class GenerateEnforcementListView(APIView):
         if not staff.has_permission('P018') and staff.assigned_zone:
             all_traders = all_traders.filter(assigned_zone=staff.assigned_zone)
         
-        paid_traders = Payment.objects.filter(
+        # Get businesses that have been paid in last 3 days
+        paid_business_ids = Payment.objects.filter(
             status='completed',
             payment_for_date__gte=overdue_cutoff
-        ).values_list('trader_id', flat=True).distinct()
+        ).values_list('business_id', flat=True).distinct()
         
-        non_compliant = all_traders.exclude(id__in=paid_traders)
+        # Find traders who have at least one non-compliant business
+        non_compliant_traders = []
+        for trader in all_traders:
+            businesses = trader.get_active_businesses()
+            has_non_compliant = False
+            for business in businesses:
+                if business.id not in paid_business_ids:
+                    has_non_compliant = True
+                    break
+            if has_non_compliant:
+                non_compliant_traders.append(trader)
         
         zone_groups = defaultdict(list)
-        for trader in non_compliant:
+        for trader in non_compliant_traders:
             zone = trader.assigned_zone or 'Unknown'
             zone_groups[zone].append(trader)
         
@@ -1255,20 +1492,17 @@ class GenerateEnforcementListView(APIView):
             if not traders:
                 continue
             
-            max_days = 0
+            max_overdue = 0
             for trader in traders:
-                if trader.last_payment_date:
-                    days = (today - trader.last_payment_date).days
-                else:
-                    days = 999
-                if days > max_days:
-                    max_days = days
+                overdue_info = calculate_trader_overdue_businesses(trader, today)
+                if overdue_info['max_overdue_days'] > max_overdue:
+                    max_overdue = overdue_info['max_overdue_days']
             
-            if max_days > 30:
+            if max_overdue > 30:
                 priority = 'critical'
-            elif max_days > 15:
+            elif max_overdue > 15:
                 priority = 'high'
-            elif max_days > 7:
+            elif max_overdue > 7:
                 priority = 'medium'
             else:
                 priority = 'low'
@@ -1278,7 +1512,7 @@ class GenerateEnforcementListView(APIView):
                 priority=priority,
                 notes=f'Auto-generated for zone {zone} - {len(traders)} traders',
                 auto_generated=True,
-                generation_reason=f'Non-compliant traders in {zone} (max {max_days} days overdue)',
+                generation_reason=f'Non-compliant businesses in {zone} (max {max_overdue} days overdue)',
                 assigned_to=staff
             )
             enforcement_list.traders.set(traders)
@@ -1288,7 +1522,7 @@ class GenerateEnforcementListView(APIView):
                 'zone': zone,
                 'trader_count': len(traders),
                 'priority': priority,
-                'max_overdue_days': max_days,
+                'max_overdue_days': max_overdue,
                 'status': enforcement_list.status
             })
             
@@ -1435,26 +1669,28 @@ class EnforcementListDetailView(APIView):
                     }, status=status.HTTP_403_FORBIDDEN)
         
         traders = enforcement_list.traders.select_related('user').all()
+        today = timezone.now().date()
+        
         trader_details = []
         total_overdue = 0
         total_due = 0
         
         for trader in traders:
-            if trader.last_payment_date:
-                overdue_days = (timezone.now().date() - trader.last_payment_date).days
-            else:
-                overdue_days = 30
+            # Get business stats
+            business_stats = get_trader_business_stats(trader)
+            daily_levy = business_stats['total_daily_levy']
             
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if overdue_days > 3:
-                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            # Get overdue info
+            overdue_info = calculate_trader_overdue_businesses(trader, today)
+            overdue_days = overdue_info['max_overdue_days']
             
-            total_due_trader = (overdue_days * daily_levy) + penalty
-            total_overdue += overdue_days
-            total_due += total_due_trader
+            total_overdue += overdue_info['total_overdue_days']
+            total_due += overdue_info['total_due']
             
-            thirty_days_ago = timezone.now().date() - timedelta(days=30)
+            priority = get_trader_priority(trader, today)
+            
+            # Get payment history
+            thirty_days_ago = today - timedelta(days=30)
             payments = Payment.objects.filter(
                 trader=trader,
                 status='completed',
@@ -1463,6 +1699,7 @@ class EnforcementListDetailView(APIView):
             
             payment_dates = [p.payment_for_date for p in payments]
             
+            # Get reminders
             reminders = NotificationLog.objects.filter(
                 recipient_type='trader',
                 recipient_id=trader.id,
@@ -1479,15 +1716,6 @@ class EnforcementListDetailView(APIView):
                     'subject': reminder.subject
                 })
             
-            if overdue_days > 30:
-                trader_priority = 'critical'
-            elif overdue_days > 15:
-                trader_priority = 'high'
-            elif overdue_days > 7:
-                trader_priority = 'medium'
-            else:
-                trader_priority = 'low'
-            
             trader_details.append({
                 'id': trader.id,
                 'trader_id': trader.trader_id_code,
@@ -1500,17 +1728,19 @@ class EnforcementListDetailView(APIView):
                 'status': trader.status,
                 'business_type': trader.get_business_type_display(),
                 'physical_setup': trader.get_physical_setup_display(),
-                'fixed_daily_levy': daily_levy,
-                'fixed_monthly_levy': float(trader.fixed_monthly_levy),
+                'total_daily_levy': daily_levy,
+                'total_monthly_levy': float(trader.fixed_monthly_levy),
+                'business_count': business_stats['business_count'],
+                'businesses': business_stats['businesses'],
                 'registration_date': trader.registration_date,
                 'overdue_days': overdue_days,
-                'penalty': round(penalty, 2),
-                'total_due': round(total_due_trader, 2),
-                'priority': trader_priority,
-                'priority_display': dict(EnforcementList.PRIORITY).get(trader_priority, 'Low'),
-                'last_payment_date': trader.last_payment_date,
-                'total_days_paid': trader.total_days_paid,
-                'total_days_excused': trader.total_days_excused,
+                'penalty': overdue_info['total_penalty'],
+                'total_due': overdue_info['total_due'],
+                'priority': priority,
+                'priority_display': dict(EnforcementList.PRIORITY).get(priority, 'Low'),
+                'last_payment_date': business_stats['last_payment_date'],
+                'total_days_paid': business_stats['total_days_paid'],
+                'total_days_excused': business_stats['total_days_excused'],
                 'current_month_days_paid': trader.current_month_days_paid,
                 'current_month_days_excused': trader.current_month_days_excused,
                 'payment_history_dates': [d.strftime('%Y-%m-%d') for d in payment_dates],
@@ -1565,18 +1795,7 @@ class EnforcementListDetailView(APIView):
 
 
 class SendReminderView(APIView):
-    """
-    Send reminder to a specific trader in enforcement list.
-    
-    POST /api/v1/authority/enforcement-list/{list_id}/remind/
-    
-    Request Body:
-    {
-        "trader_id": 123,
-        "message": "Custom message",
-        "channel": "both"
-    }
-    """
+    """Send reminder to a specific trader in enforcement list."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request, list_id):
@@ -1611,19 +1830,17 @@ class SendReminderView(APIView):
                 'error': 'Trader not found in this enforcement list'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        if trader.last_payment_date:
-            overdue_days = (timezone.now().date() - trader.last_payment_date).days
-        else:
-            overdue_days = 30
+        # Calculate overdue using business data
+        today = timezone.now().date()
+        overdue_info = calculate_trader_overdue_businesses(trader, today)
+        overdue_days = overdue_info['max_overdue_days']
+        total_due = overdue_info['total_due']
+        business_count = overdue_info['business_count']
         
-        daily_levy = float(trader.fixed_daily_levy)
-        penalty = 0
-        if overdue_days > 3:
-            penalty = (daily_levy * 0.1) * (overdue_days - 3)
-        total_due = (overdue_days * daily_levy) + penalty
+        daily_levy = get_trader_business_stats(trader)['total_daily_levy']
         
         if overdue_days > 30:
-            priority_text = "HATUA ZA DHARURA! Biashara inaweza kusimamishwa."
+            priority_text = "HATUA ZA DHARURA! Biashara zinaweza kusimamishwa."
         elif overdue_days > 15:
             priority_text = "ONYO KALI! Afisa atakujia uwanjani."
         elif overdue_days > 7:
@@ -1645,8 +1862,8 @@ Unakumbushwa kwamba bado haujalipa ushuru wako wa siku {overdue_days}.
 MUHTASARI WA DENI:
 Siku za Kuchelewa: {overdue_days}
 Ushuru wa Siku: {daily_levy:,.0f} TZS
-Ushuru Jumla: {overdue_days * daily_levy:,.0f} TZS
-Adhabu (10%/siku): {penalty:,.0f} TZS
+Idadi ya Biashara: {business_count}
+Adhabu (10%/siku): {overdue_info['total_penalty']:,.0f} TZS
 Jumla ya Deni: {total_due:,.0f} TZS
 
 {priority_text}
@@ -1714,17 +1931,7 @@ DMS Team
 
 
 class SendBulkReminderView(APIView):
-    """
-    Send reminders to all traders in an enforcement list.
-    
-    POST /api/v1/authority/enforcement-list/{list_id}/remind-all/
-    
-    Request Body:
-    {
-        "channel": "both",
-        "message": "Custom message"
-    }
-    """
+    """Send reminders to all traders in an enforcement list."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request, list_id):
@@ -1751,18 +1958,13 @@ class SendBulkReminderView(APIView):
         sent_count = 0
         failed_count = 0
         results = []
+        today = timezone.now().date()
         
         for trader in traders:
-            if trader.last_payment_date:
-                overdue_days = (timezone.now().date() - trader.last_payment_date).days
-            else:
-                overdue_days = 30
-            
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if overdue_days > 3:
-                penalty = (daily_levy * 0.1) * (overdue_days - 3)
-            total_due = (overdue_days * daily_levy) + penalty
+            overdue_info = calculate_trader_overdue_businesses(trader, today)
+            overdue_days = overdue_info['max_overdue_days']
+            total_due = overdue_info['total_due']
+            daily_levy = get_trader_business_stats(trader)['total_daily_levy']
             
             if custom_message:
                 message = custom_message
@@ -1775,7 +1977,7 @@ Unakumbushwa kwamba bado haujalipa ushuru wako wa siku {overdue_days}.
 MUHTASARI WA DENI:
 Siku za Kuchelewa: {overdue_days}
 Ushuru Jumla: {overdue_days * daily_levy:,.0f} TZS
-Adhabu: {penalty:,.0f} TZS
+Adhabu: {overdue_info['total_penalty']:,.0f} TZS
 Jumla ya Deni: {total_due:,.0f} TZS
 
 Tafadhali lipa haraka.
@@ -1845,17 +2047,7 @@ DMS Team
 
 
 class RemoveTraderFromEnforcementView(APIView):
-    """
-    Remove a trader from enforcement list.
-    
-    POST /api/v1/authority/enforcement-list/{list_id}/remove/
-    
-    Request Body:
-    {
-        "trader_id": 123,
-        "reason": "Trader paid their dues"
-    }
-    """
+    """Remove a trader from enforcement list."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request, list_id):
@@ -1913,11 +2105,7 @@ class RemoveTraderFromEnforcementView(APIView):
 
 
 class ExportEnforcementListCSVView(APIView):
-    """
-    Export enforcement list as CSV.
-    
-    GET /api/v1/authority/enforcement-list/{list_id}/export/
-    """
+    """Export enforcement list as CSV."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def get(self, request, list_id):
@@ -1944,24 +2132,19 @@ class ExportEnforcementListCSVView(APIView):
         
         writer.writerow([
             'Trader ID', 'Full Name', 'Phone Number', 'Category', 'Location',
-            'Zone', 'Status', 'Daily Levy', 'Overdue Days', 'Penalty',
-            'Total Due', 'Last Payment Date', 'Total Days Paid',
-            'Total Days Excused', 'Current Month Paid', 'Current Month Excused'
+            'Zone', 'Status', 'Total Daily Levy', 'Business Count',
+            'Businesses', 'Overdue Days', 'Penalty', 'Total Due',
+            'Last Payment Date', 'Total Days Paid', 'Total Days Excused'
         ])
         
         traders = enforcement_list.traders.select_related('user').all()
+        today = timezone.now().date()
         
         for trader in traders:
-            if trader.last_payment_date:
-                overdue_days = (timezone.now().date() - trader.last_payment_date).days
-            else:
-                overdue_days = 30
+            business_stats = get_trader_business_stats(trader)
+            overdue_info = calculate_trader_overdue_businesses(trader, today)
             
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if overdue_days > 3:
-                penalty = (daily_levy * 0.1) * (overdue_days - 3)
-            total_due = (overdue_days * daily_levy) + penalty
+            businesses_str = ", ".join([b['name'] for b in business_stats['businesses']])
             
             writer.writerow([
                 trader.trader_id_code,
@@ -1971,15 +2154,15 @@ class ExportEnforcementListCSVView(APIView):
                 trader.location,
                 trader.assigned_zone,
                 trader.status,
-                daily_levy,
-                overdue_days,
-                round(penalty, 2),
-                round(total_due, 2),
-                trader.last_payment_date.strftime('%Y-%m-%d') if trader.last_payment_date else '',
-                trader.total_days_paid,
-                trader.total_days_excused,
-                trader.current_month_days_paid,
-                trader.current_month_days_excused
+                business_stats['total_daily_levy'],
+                business_stats['business_count'],
+                businesses_str,
+                overdue_info['max_overdue_days'],
+                overdue_info['total_penalty'],
+                overdue_info['total_due'],
+                business_stats['last_payment_date'].strftime('%Y-%m-%d') if business_stats['last_payment_date'] else '',
+                business_stats['total_days_paid'],
+                business_stats['total_days_excused']
             ])
         
         AuditLogService.log_action(
@@ -1995,11 +2178,7 @@ class ExportEnforcementListCSVView(APIView):
 
 
 class EnforcementListStatisticsView(APIView):
-    """
-    Get enforcement list statistics dashboard.
-    
-    GET /api/v1/authority/enforcement-list/statistics/
-    """
+    """Get enforcement list statistics dashboard."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def get(self, request):
@@ -2036,23 +2215,9 @@ class EnforcementListStatisticsView(APIView):
         }
         
         for trader in all_traders:
-            if trader.last_payment_date:
-                days = (today - trader.last_payment_date).days
-            else:
-                days = 30
-            
-            if days > 30:
-                priority_stats['critical']['count'] += 1
-                priority_stats['critical']['traders'].append(trader.id)
-            elif days > 15:
-                priority_stats['high']['count'] += 1
-                priority_stats['high']['traders'].append(trader.id)
-            elif days > 7:
-                priority_stats['medium']['count'] += 1
-                priority_stats['medium']['traders'].append(trader.id)
-            else:
-                priority_stats['low']['count'] += 1
-                priority_stats['low']['traders'].append(trader.id)
+            priority = get_trader_priority(trader, today)
+            priority_stats[priority]['count'] += 1
+            priority_stats[priority]['traders'].append(trader.id)
         
         this_month_lists = lists.filter(date__gte=this_month_start)
         this_month_created = this_month_lists.count()
@@ -2244,7 +2409,7 @@ class GenerateAdminReportView(APIView):
                 created_at__range=(today_start, timezone.now())
             ).count()
             
-            # ✅ FIXED: Using Payment model for revenue
+            # Get total revenue from payments
             total_revenue = Payment.objects.filter(
                 status='completed'
             ).aggregate(total=Sum('amount'))['total'] or 0
@@ -2532,10 +2697,7 @@ class SystemMetricsView(APIView):
 # ============================================================================
 
 class AuthorityAvailableReportsView(APIView):
-    """
-    Get available reports for the logged-in authority user based on role.
-    GET /api/v1/authority/reports/available/
-    """
+    """Get available reports for the logged-in authority user."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def get(self, request):
@@ -2559,30 +2721,24 @@ class AuthorityAvailableReportsView(APIView):
 
 
 class GenerateAuthorityRevenueReportView(APIView):
-    """
-    Generate Revenue Report - Only for Revenue Officer, Supervisor, Admin
-    POST /api/v1/authority/reports/revenue/generate/
-    """
+    """Generate Revenue Report - UPDATED with business support."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request):
         staff = request.user.authority_profile
         
-        # Check P004 permission
         if not staff.has_permission('P004'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P004 required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Check role-based permission
         if not AuthReportService.can_generate_revenue_report(staff):
             return Response({
                 'success': False,
                 'error': 'You do not have permission to generate revenue reports. Required role: Revenue Officer, Supervisor, or Admin.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Validate required fields
         start_date = request.data.get('start_date')
         end_date = request.data.get('end_date')
         format_type = request.data.get('format', 'json').lower()
@@ -2608,21 +2764,20 @@ class GenerateAuthorityRevenueReportView(APIView):
                 'error': 'Start date cannot be after end date'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Get optional filters
         zone = request.data.get('zone')
         category = request.data.get('category')
+        business_id = request.data.get('business_id')  # NEW: Filter by specific business
         
         try:
-            # Generate report data
             report_data = AuthReportService.generate_revenue_report(
                 start_date=start,
                 end_date=end,
                 authority=staff,
                 zone=zone,
-                category=category
+                category=category,
+                business_id=business_id  # NEW
             )
             
-            # Log the action
             AuditLogService.log_action(
                 user=staff.user,
                 action_type='generate_report',
@@ -2632,33 +2787,29 @@ class GenerateAuthorityRevenueReportView(APIView):
                     'end_date': end_date,
                     'zone': zone,
                     'category': category,
+                    'business_id': business_id,
                     'format': format_type
                 },
                 affected_entity='Report',
                 affected_id=0
             )
             
-            # ✅ Handle different formats
             if format_type == 'pdf':
                 try:
-                    # ✅ export_to_pdf returns bytes directly
                     pdf_bytes = AuthReportService.export_to_pdf(report_data)
                     
-                    # ✅ Check if it's a valid PDF
                     if not pdf_bytes.startswith(b'%PDF'):
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Invalid PDF content'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Check if PDF has content
                     if len(pdf_bytes) < 100:
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Generated file is too small'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Create response with proper headers
                     response = HttpResponse(pdf_bytes, content_type='application/pdf')
                     response['Content-Disposition'] = f'attachment; filename="revenue_report_{start_date}_to_{end_date}.pdf"'
                     response['Content-Length'] = len(pdf_bytes)
@@ -2674,11 +2825,9 @@ class GenerateAuthorityRevenueReportView(APIView):
             
             elif format_type == 'excel':
                 try:
-                    # ✅ excel export returns BytesIO, need .getvalue()
                     excel_buffer = AuthReportService.export_to_excel(report_data)
                     excel_bytes = excel_buffer.getvalue()
                     
-                    # ✅ Check if Excel has content
                     if len(excel_bytes) < 100:
                         return Response({
                             'success': False,
@@ -2701,7 +2850,6 @@ class GenerateAuthorityRevenueReportView(APIView):
             
             elif format_type == 'csv':
                 try:
-                    # ✅ csv export returns string
                     csv_content = AuthReportService.export_to_csv(report_data)
                     
                     response = HttpResponse(csv_content, content_type='text/csv')
@@ -2715,7 +2863,6 @@ class GenerateAuthorityRevenueReportView(APIView):
                     }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
             
             else:
-                # ✅ Return JSON for default
                 return Response({
                     'success': True,
                     'report': report_data
@@ -2736,30 +2883,24 @@ class GenerateAuthorityRevenueReportView(APIView):
 
 
 class GenerateAuthorityComplianceReportView(APIView):
-    """
-    Generate Compliance Report - Available to Field Officer, Revenue Officer, Supervisor, Admin
-    POST /api/v1/authority/reports/compliance/generate/
-    """
+    """Generate Compliance Report - UPDATED with business support."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request):
         staff = request.user.authority_profile
         
-        # Check P004 permission
         if not staff.has_permission('P004'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P004 required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Check role-based permission
         if not AuthReportService.can_generate_compliance_report(staff):
             return Response({
                 'success': False,
                 'error': 'You do not have permission to generate compliance reports. Required role: Field Officer, Revenue Officer, Supervisor, or Admin.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Validate required fields
         month = request.data.get('month')
         year = request.data.get('year')
         format_type = request.data.get('format', 'json').lower()
@@ -2781,11 +2922,9 @@ class GenerateAuthorityComplianceReportView(APIView):
                 'error': 'Invalid month or year. Month must be 1-12'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Get optional filters
         zone = request.data.get('zone')
         
         try:
-            # Generate report data
             report_data = AuthReportService.generate_compliance_report(
                 month=month,
                 year=year,
@@ -2793,7 +2932,6 @@ class GenerateAuthorityComplianceReportView(APIView):
                 zone=zone
             )
             
-            # Log the action
             AuditLogService.log_action(
                 user=staff.user,
                 action_type='generate_report',
@@ -2808,27 +2946,22 @@ class GenerateAuthorityComplianceReportView(APIView):
                 affected_id=0
             )
             
-            # ✅ Handle different formats
             if format_type == 'pdf':
                 try:
-                    # ✅ export_to_pdf returns bytes directly
                     pdf_bytes = AuthReportService.export_to_pdf(report_data)
                     
-                    # ✅ Check if it's a valid PDF
                     if not pdf_bytes.startswith(b'%PDF'):
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Invalid PDF content'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Check if PDF has content
                     if len(pdf_bytes) < 100:
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Generated file is too small'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Create response with proper headers
                     response = HttpResponse(pdf_bytes, content_type='application/pdf')
                     response['Content-Disposition'] = f'attachment; filename="compliance_report_{year}_{month:02d}.pdf"'
                     response['Content-Length'] = len(pdf_bytes)
@@ -2880,7 +3013,6 @@ class GenerateAuthorityComplianceReportView(APIView):
                     }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
             
             else:
-                # ✅ Return JSON for default
                 return Response({
                     'success': True,
                     'report': report_data
@@ -2901,35 +3033,28 @@ class GenerateAuthorityComplianceReportView(APIView):
 
 
 class GenerateAuthorityTraderReportView(APIView):
-    """
-    Generate Trader Report - Available to Desk Officer, Revenue Officer, Supervisor, Admin
-    POST /api/v1/authority/reports/trader/generate/
-    """
+    """Generate Trader Report - UPDATED with business support."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request):
         staff = request.user.authority_profile
         
-        # Check P004 permission
         if not staff.has_permission('P004'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P004 required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Check role-based permission
         if not AuthReportService.can_generate_trader_report(staff):
             return Response({
                 'success': False,
                 'error': 'You do not have permission to generate trader reports. Required role: Desk Officer, Revenue Officer, Supervisor, or Admin.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Get optional filters
         zone = request.data.get('zone')
         status_filter = request.data.get('status')
         format_type = request.data.get('format', 'json').lower()
         
-        # Validate status filter
         if status_filter and status_filter not in ['active', 'suspended', 'inactive']:
             return Response({
                 'success': False,
@@ -2937,14 +3062,12 @@ class GenerateAuthorityTraderReportView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
         
         try:
-            # Generate report data
             report_data = AuthReportService.generate_trader_report(
                 authority=staff,
                 zone=zone,
                 status=status_filter
             )
             
-            # Log the action
             AuditLogService.log_action(
                 user=staff.user,
                 action_type='generate_report',
@@ -2958,27 +3081,22 @@ class GenerateAuthorityTraderReportView(APIView):
                 affected_id=0
             )
             
-            # ✅ Handle different formats
             if format_type == 'pdf':
                 try:
-                    # ✅ export_to_pdf returns bytes directly
                     pdf_bytes = AuthReportService.export_to_pdf(report_data)
                     
-                    # ✅ Check if it's a valid PDF
                     if not pdf_bytes.startswith(b'%PDF'):
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Invalid PDF content'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Check if PDF has content
                     if len(pdf_bytes) < 100:
                         return Response({
                             'success': False,
                             'error': 'PDF generation failed: Generated file is too small'
                         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
                     
-                    # ✅ Create response with proper headers
                     response = HttpResponse(pdf_bytes, content_type='application/pdf')
                     response['Content-Disposition'] = f'attachment; filename="trader_report_{timezone.now().strftime("%Y%m%d")}.pdf"'
                     response['Content-Length'] = len(pdf_bytes)
@@ -3030,7 +3148,6 @@ class GenerateAuthorityTraderReportView(APIView):
                     }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
             
             else:
-                # ✅ Return JSON for default
                 return Response({
                     'success': True,
                     'report': report_data
@@ -3049,7 +3166,10 @@ class GenerateAuthorityTraderReportView(APIView):
                 'error': f'Failed to generate report: {str(e)}'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-# apps/management/views.py - Add this class
+
+# ============================================================================
+# REVENUE HISTORY VIEW - UPDATED WITH BUSINESS SUPPORT
+# ============================================================================
 
 class RevenueHistoryView(APIView):
     """
@@ -3059,10 +3179,7 @@ class RevenueHistoryView(APIView):
     
     Query params:
     - range: week | month | year (default: week)
-    
-    Returns:
-    - chart_data: Array of {date, revenue, target}
-    - statistics: {total, average, max, target_total, achievement_rate}
+    - business_id: filter by specific business (optional)
     """
     permission_classes = [IsAuthenticated, IsAuthority]
     
@@ -3076,49 +3193,58 @@ class RevenueHistoryView(APIView):
             }, status=status.HTTP_403_FORBIDDEN)
         
         range_param = request.query_params.get('range', 'week')
+        business_id = request.query_params.get('business_id')
         today = timezone.now().date()
         
         # ============================================
-        # TARGET CONFIGURATION (Fixed values)
+        # TARGET CONFIGURATION
         # ============================================
-        TARGET_DAILY = 100000      # 100,000 TZS per day
-        TARGET_WEEKLY = 700000     # 700,000 TZS per week
-        TARGET_MONTHLY = 2800000   # 2,800,000 TZS per month
-        TARGET_YEARLY = 33600000   # 33,600,000 TZS per year
+        TARGET_DAILY = 100000
+        TARGET_WEEKLY = 700000
+        TARGET_MONTHLY = 2800000
+        TARGET_YEARLY = 33600000
         
         # ============================================
         # DATE RANGE SETUP
         # ============================================
         if range_param == 'week':
             start_date = today - timedelta(days=6)
-            date_format = '%a'
-            label_format = '%A, %d %b'
             num_days = 7
             target_total = TARGET_WEEKLY
             target_per_day = TARGET_DAILY
+            date_format = '%a'
+            label_format = '%A, %d %b'
         elif range_param == 'month':
             start_date = today - timedelta(days=29)
-            date_format = '%d %b'
-            label_format = '%B %d'
             num_days = 30
             target_total = TARGET_MONTHLY
             target_per_day = TARGET_MONTHLY / 30
+            date_format = '%d %b'
+            label_format = '%B %d'
         else:  # year
             start_date = today - timedelta(days=364)
-            date_format = '%b'
-            label_format = '%B %Y'
             num_days = 365
             target_total = TARGET_YEARLY
             target_per_day = TARGET_YEARLY / 365
+            date_format = '%b'
+            label_format = '%B %Y'
         
         # ============================================
-        # GET REAL REVENUE FROM PAYMENT MODEL
+        # GET REVENUE - With Business Support
         # ============================================
         payments = Payment.objects.filter(
             status='completed',
             payment_for_date__gte=start_date,
             payment_for_date__lte=today
         )
+        
+        # Filter by business if specified
+        if business_id:
+            payments = payments.filter(business_id=business_id)
+        
+        # Zone filter
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            payments = payments.filter(trader__assigned_zone=staff.assigned_zone)
         
         # Group by date
         revenue_by_date = payments.values('payment_for_date').annotate(
@@ -3131,7 +3257,7 @@ class RevenueHistoryView(APIView):
             revenue_map[item['payment_for_date']] = float(item['total'])
         
         # ============================================
-        # BUILD CHART DATA WITH TARGETS
+        # BUILD CHART DATA
         # ============================================
         chart_data = []
         total_revenue = 0
@@ -3143,9 +3269,7 @@ class RevenueHistoryView(APIView):
             label = current_date.strftime(label_format)
             revenue = revenue_map.get(current_date, 0)
             
-            # Calculate target for this specific day
-            # Use daily target base, but can be adjusted for weekends if needed
-            is_weekend = current_date.weekday() in [5, 6]  # Saturday, Sunday
+            is_weekend = current_date.weekday() in [5, 6]
             daily_target = target_per_day * (0.8 if is_weekend else 1.0)
             
             chart_data.append({
@@ -3164,25 +3288,36 @@ class RevenueHistoryView(APIView):
             
             current_date += timedelta(days=1)
         
+        # Get business info if filtering
+        business_info = None
+        if business_id:
+            try:
+                business = TraderBusiness.objects.get(id=business_id)
+                business_info = {
+                    'id': business.id,
+                    'name': business.business_name,
+                    'category': business.category,
+                    'daily_levy': float(business.fixed_daily_levy)
+                }
+            except TraderBusiness.DoesNotExist:
+                pass
+        
         # ============================================
         # CALCULATE STATISTICS
         # ============================================
         max_revenue = max([d['revenue'] for d in chart_data]) if chart_data else 0
         avg_revenue = total_revenue / num_days if num_days > 0 else 0
         
-        # Daily target achievement
         days_meeting_target = sum(
             1 for d in chart_data 
             if d['revenue'] >= d['target'] and d['revenue'] > 0
         )
         
-        # Overall achievement rate
         achievement_rate = round(
             (days_meeting_target / num_days * 100) if num_days > 0 else 0,
             1
         )
         
-        # Target achievement based on revenue
         target_achievement = round(
             (total_revenue / target_total * 100) if target_total > 0 else 0,
             1
@@ -3193,6 +3328,7 @@ class RevenueHistoryView(APIView):
             'data': {
                 'chart_data': chart_data,
                 'range': range_param,
+                'business_info': business_info,
                 'targets': {
                     'daily': TARGET_DAILY,
                     'weekly': TARGET_WEEKLY,

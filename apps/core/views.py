@@ -1,4 +1,5 @@
-# apps/core/views.py - COMPLETE CLEAN VERSION (No Declaration)
+# apps/core/views.py - COMPLETE FULL FILE WITH ALL VIEWS
+
 import base64
 import re
 from io import BytesIO
@@ -26,7 +27,7 @@ from .models import (
     User, TraderProfile, AuthorityProfile, AdminProfile,
     OTP, IDCard,
     LevyCategory, PenaltyConfig, PaymentMode,
-    Zone, ZoneAssignmentLog
+    Zone, ZoneAssignmentLog, TraderBusiness
 )
 
 # IMPORT Payment from trading app
@@ -41,12 +42,17 @@ from .serializers import (
     LevyCategorySerializer, LevyCategoryCreateSerializer,
     PenaltyConfigSerializer, PenaltyConfigUpdateSerializer,
     PaymentModeSerializer, PaymentModeCreateSerializer,
-    ZoneSerializer, ZoneAssignmentLogSerializer
+    ZoneSerializer, ZoneAssignmentLogSerializer,
+    # Business Serializers
+    TraderBusinessSerializer, TraderBusinessCreateSerializer,
+    TraderBusinessUpdateSerializer, SetPrimaryBusinessSerializer,
+    BusinessPaymentSelectionSerializer
 )
 
 # Import from services.py for all core services
 from .services import (
-    OTPService, AuthService, TraderService, NotificationService
+    OTPService, AuthService, TraderService, NotificationService,
+    BusinessService
 )
 
 # Import IDCardService from the new file
@@ -348,7 +354,15 @@ class VerifyOTPView(APIView):
 
 
 class ResendOTPView(APIView):
-    """Resend OTP - POST /api/v1/auth/resend-otp/"""
+    """
+    Resend OTP - POST /api/v1/auth/resend-otp/
+    
+    Request body:
+    {
+        "user_id": 123,
+        "otp_type": "login"  # or "reset_pin"
+    }
+    """
     permission_classes = [AllowAny]
     
     def post(self, request):
@@ -473,9 +487,6 @@ class ResetPinView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# apps/core/views.py
-# apps/core/views.py - Updated ChangePinView
-
 class ChangePinView(APIView):
     """
     Change PIN - POST /api/v1/trader/change-pin/
@@ -490,30 +501,16 @@ class ChangePinView(APIView):
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
-        # ============================================
-        # CHECK IF USER IS TRADER
-        # ============================================
         if request.user.user_type != 'trader':
             return Response({
                 'success': False,
                 'error': 'Only traders can change PIN'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ============================================
-        # GET DATA FROM REQUEST
-        # ============================================
         current_pin = request.data.get('current_pin')
         new_pin = request.data.get('new_pin')
         confirm_pin = request.data.get('confirm_pin')
         
-        print(f"[Change PIN] User: {request.user.username}")
-        print(f"[Change PIN] Phone: {request.user.phone_number}")
-        print(f"[Change PIN] Current PIN provided: {current_pin}")
-        print(f"[Change PIN] New PIN: {new_pin}")
-        
-        # ============================================
-        # VALIDATE REQUIRED FIELDS
-        # ============================================
         if not current_pin:
             return Response({
                 'success': False,
@@ -535,10 +532,6 @@ class ChangePinView(APIView):
                 'field': 'confirm_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # VALIDATE PIN FORMAT
-        # ============================================
-        # Check if PINs are digits
         if not current_pin.isdigit():
             return Response({
                 'success': False,
@@ -553,7 +546,6 @@ class ChangePinView(APIView):
                 'field': 'new_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check PIN length
         if len(current_pin) != 4:
             return Response({
                 'success': False,
@@ -568,9 +560,6 @@ class ChangePinView(APIView):
                 'field': 'new_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # VALIDATE PIN MATCH
-        # ============================================
         if new_pin != confirm_pin:
             return Response({
                 'success': False,
@@ -578,7 +567,6 @@ class ChangePinView(APIView):
                 'field': 'confirm_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check if new PIN is same as current
         if current_pin == new_pin:
             return Response({
                 'success': False,
@@ -586,31 +574,11 @@ class ChangePinView(APIView):
                 'field': 'new_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # ✅ VERIFY CURRENT PIN
-        # ============================================
         from django.contrib.auth.hashers import check_password, make_password
         
-        print(f"[Change PIN] Stored password hash: {request.user.password[:50]}...")
-        print(f"[Change PIN] Checking PIN: {current_pin}")
-        
-        # Check if the current PIN matches the stored hash
         is_valid = check_password(current_pin, request.user.password)
         
-        print(f"[Change PIN] PIN valid: {is_valid}")
-        
         if not is_valid:
-            # 🔍 Try to find the correct PIN (for debugging & user help)
-            common_pins = ['1234', '0000', '1111', '2222', '3333', '4444', 
-                          '5555', '6666', '7777', '8888', '9999']
-            found_pin = None
-            
-            for pin in common_pins:
-                if check_password(pin, request.user.password):
-                    found_pin = pin
-                    break
-            
-            # Log failed attempt for security
             try:
                 from apps.management.models import AuditLog
                 AuditLog.objects.create(
@@ -626,36 +594,16 @@ class ChangePinView(APIView):
             except Exception as e:
                 print(f"[Audit] Error: {e}")
             
-            if found_pin:
-                return Response({
-                    'success': False,
-                    'error': f'Current PIN is incorrect. Did you mean "{found_pin}"?',
-                    'field': 'current_pin',
-                    'hint': found_pin,
-                    'message': 'Please try again with the correct PIN or use "Forgot PIN" to reset.'
-                }, status=status.HTTP_400_BAD_REQUEST)
-            
             return Response({
                 'success': False,
                 'error': 'Current PIN is incorrect. Please try again or use "Forgot PIN" to reset.',
                 'field': 'current_pin'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # ✅ CHANGE PIN
-        # ============================================
-        # Hash the new PIN
         hashed_pin = make_password(new_pin)
         request.user.password = hashed_pin
         request.user.save()
         
-        print(f"[Change PIN] ✅ PIN changed successfully for {request.user.username}")
-        print(f"[Change PIN] New PIN: {new_pin}")
-        print(f"[Change PIN] New hash: {request.user.password[:50]}...")
-        
-        # ============================================
-        # LOG THE ACTION
-        # ============================================
         try:
             from apps.management.models import AuditLog
             AuditLog.objects.create(
@@ -670,39 +618,14 @@ class ChangePinView(APIView):
         except Exception as e:
             print(f"[Change PIN] Audit log error: {e}")
         
-        # ============================================
-        # SEND NOTIFICATION (SMS + Email)
-        # ============================================
         try:
             from apps.core.services import NotificationService
             
-            # Send SMS
             NotificationService.send_sms(
                 phone_number=request.user.phone_number,
-                message=f"DMS: Your PIN has been changed successfully. New PIN: {new_pin}. If you did not make this change, contact support immediately.",
+                message=f"DMS: Your PIN has been changed successfully. If you did not make this change, contact support immediately.",
                 recipient=request.user
             )
-            
-            # Send Email if exists
-            if request.user.email:
-                NotificationService.send_email(
-                    to_email=request.user.email,
-                    subject="DMS - PIN Changed Successfully",
-                    plain_message=f"""
-Dear {request.user.full_name},
-
-Your DMS PIN has been changed successfully.
-
-----------------------------------------
-New PIN: {new_pin}
-----------------------------------------
-
-If you did not make this change, please contact DMS support immediately.
-
-Best regards,
-DMS Team
-"""
-                )
         except Exception as e:
             print(f"[Change PIN] Notification error: {e}")
         
@@ -710,6 +633,7 @@ DMS Team
             'success': True,
             'message': 'PIN changed successfully. A notification has been sent to your phone.'
         }, status=status.HTTP_200_OK)
+
 
 class LogoutView(APIView):
     """Logout - POST /api/v1/auth/logout/"""
@@ -734,33 +658,18 @@ class LogoutView(APIView):
             'message': 'Logged out successfully'
         }, status=status.HTTP_200_OK)
 
-# =========================
-# CHANGE PASSWORD (Authority & Admin)
-# =========================
 
 class ChangePasswordView(APIView):
-    """
-    Change password for authenticated users (Authority & Admin)
-    POST /api/v1/auth/change-password/
-    
-    Request body:
-    {
-        "current_password": "old_password",
-        "new_password": "new_password",
-        "confirm_password": "new_password"
-    }
-    """
+    """Change password for authenticated users (Authority & Admin)"""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
         user = request.user
         
-        # Validate required fields
         current_password = request.data.get('current_password')
         new_password = request.data.get('new_password')
         confirm_password = request.data.get('confirm_password')
         
-        # Check if all fields are provided
         if not current_password:
             return Response({
                 'success': False,
@@ -779,32 +688,27 @@ class ChangePasswordView(APIView):
                 'error': 'Confirm password is required'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check if new passwords match
         if new_password != confirm_password:
             return Response({
                 'success': False,
                 'error': 'New passwords do not match'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check password length
         if len(new_password) < 8:
             return Response({
                 'success': False,
                 'error': 'Password must be at least 8 characters'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Verify current password
         if not user.check_password(current_password):
             return Response({
                 'success': False,
                 'error': 'Current password is incorrect'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Set new password
         user.set_password(new_password)
         user.save()
         
-        # Log the action
         try:
             from apps.management.models import AuditLog
             AuditLog.objects.create(
@@ -823,8 +727,10 @@ class ChangePasswordView(APIView):
             'success': True,
             'message': 'Password changed successfully'
         }, status=status.HTTP_200_OK)
+
+
 # =========================
-# TRADER DASHBOARD VIEWS
+# TRADER DASHBOARD & PROFILE VIEWS
 # =========================
 
 class TraderDashboardView(APIView):
@@ -908,9 +814,9 @@ class TraderCategoryView(APIView):
             }, status=status.HTTP_404_NOT_FOUND)
         
         categories = {
-            'A': {'name': 'Category A', 'daily_minimum': 500, 'monthly_minimum': 15000, 'business_types': 'Fruits, vegetables, small items', 'physical_setup': 'Makeshift/Street'},
-            'B': {'name': 'Category B', 'daily_minimum': 1000, 'monthly_minimum': 30000, 'business_types': 'Clothes, phone accessories, cooked food', 'physical_setup': 'Market stall'},
-            'C': {'name': 'Category C', 'daily_minimum': 2000, 'monthly_minimum': 60000, 'business_types': 'Electronics, furniture, wholesale', 'physical_setup': 'Permanent shop'}
+            'A': {'name': 'Category A', 'daily_minimum': 500, 'monthly_minimum': 15000},
+            'B': {'name': 'Category B', 'daily_minimum': 1000, 'monthly_minimum': 30000},
+            'C': {'name': 'Category C', 'daily_minimum': 2000, 'monthly_minimum': 60000}
         }
         
         return Response({
@@ -920,6 +826,642 @@ class TraderCategoryView(APIView):
             'all_categories': categories,
             'daily_levy': float(trader.fixed_daily_levy),
             'monthly_levy': float(trader.fixed_monthly_levy)
+        }, status=status.HTTP_200_OK)
+
+
+# =========================
+# TRADER BUSINESS VIEWS (READ ONLY)
+# =========================
+
+class TraderBusinessListView(APIView):
+    """
+    Get all businesses for logged-in trader - READ ONLY.
+    
+    GET /api/v1/trader/businesses/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can view businesses'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        status_filter = request.query_params.get('status')
+        businesses = BusinessService.get_businesses(trader.id, status_filter)
+        serializer = TraderBusinessSerializer(businesses, many=True)
+        
+        total_daily = trader.get_total_daily_levy()
+        total_monthly = trader.get_total_monthly_levy()
+        
+        return Response({
+            'success': True,
+            'count': businesses.count(),
+            'total_daily_levy': float(total_daily),
+            'total_monthly_levy': float(total_monthly),
+            'has_multiple_businesses': trader.has_multiple_businesses(),
+            'businesses': serializer.data
+        }, status=status.HTTP_200_OK)
+
+
+class TraderBusinessDetailView(APIView):
+    """
+    Get a specific business for logged-in trader - READ ONLY.
+    
+    GET /api/v1/trader/businesses/<business_id>/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request, business_id):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can view businesses'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        try:
+            business = TraderBusiness.objects.get(id=business_id, trader=trader)
+        except TraderBusiness.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Business not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        serializer = TraderBusinessSerializer(business)
+        
+        return Response({
+            'success': True,
+            'business': serializer.data
+        }, status=status.HTTP_200_OK)
+
+
+class BusinessPaymentSummaryView(APIView):
+    """
+    Get payment summary for selected businesses - READ ONLY.
+    
+    GET /api/v1/trader/businesses/payment-summary/
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        if request.user.user_type != 'trader':
+            return Response({
+                'success': False,
+                'error': 'Only traders can view payment summary'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = request.user.trader_profile
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        business_ids_param = request.query_params.get('business_ids', '')
+        business_ids = []
+        if business_ids_param:
+            try:
+                business_ids = [int(x.strip()) for x in business_ids_param.split(',') if x.strip()]
+            except ValueError:
+                return Response({
+                    'success': False,
+                    'error': 'Invalid business_ids format. Use comma-separated integers.'
+                }, status=status.HTTP_400_BAD_REQUEST)
+        
+        date_param = request.query_params.get('date')
+        if date_param:
+            try:
+                date = datetime.strptime(date_param, '%Y-%m-%d').date()
+            except ValueError:
+                return Response({
+                    'success': False,
+                    'error': 'Invalid date format. Use YYYY-MM-DD.'
+                }, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            date = timezone.now().date()
+        
+        is_valid, invalid_ids, businesses = BusinessService.validate_business_ownership(
+            trader.id, business_ids
+        )
+        
+        if not is_valid:
+            return Response({
+                'success': False,
+                'error': f'Invalid business IDs: {invalid_ids}'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        if not business_ids:
+            businesses = trader.get_active_businesses()
+        
+        business_statuses = []
+        total_daily_levy = 0
+        total_paid = 0
+        
+        for business in businesses:
+            has_paid = Payment.objects.filter(
+                business=business,
+                payment_for_date=date,
+                status='completed'
+            ).exists()
+            has_excuse = business.has_excuse_on_date(date)
+            
+            total_daily_levy += float(business.fixed_daily_levy)
+            if has_paid:
+                total_paid += float(business.fixed_daily_levy)
+            
+            business_statuses.append({
+                'id': business.id,
+                'name': business.business_name,
+                'category': business.category,
+                'daily_levy': float(business.fixed_daily_levy),
+                'has_paid_today': has_paid,
+                'has_excuse_today': has_excuse,
+                'is_compliant_today': has_paid or has_excuse,
+                'status': 'paid' if has_paid else 'excused' if has_excuse else 'pending'
+            })
+        
+        return Response({
+            'success': True,
+            'date': date.isoformat(),
+            'business_count': len(business_statuses),
+            'businesses': business_statuses,
+            'total_daily_levy': total_daily_levy,
+            'total_paid_today': total_paid,
+            'total_due_today': total_daily_levy - total_paid,
+            'all_paid': total_paid == total_daily_levy and total_daily_levy > 0
+        }, status=status.HTTP_200_OK)
+
+
+# =========================
+# AUTHORITY BUSINESS VIEWS (FULL CRUD - P011)
+# =========================
+
+class AuthorityBusinessListView(APIView):
+    """
+    Get all businesses for a trader - Authority only.
+    
+    GET /api/v1/authority/traders/<trader_id>/businesses/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request, trader_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = TraderProfile.objects.get(id=trader_id)
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        businesses = trader.get_active_businesses()
+        serializer = TraderBusinessSerializer(businesses, many=True)
+        
+        return Response({
+            'success': True,
+            'count': businesses.count(),
+            'businesses': serializer.data
+        }, status=status.HTTP_200_OK)
+
+
+class AuthorityBusinessCreateView(APIView):
+    """
+    Create a new business for a trader - Authority only.
+    
+    POST /api/v1/authority/traders/<trader_id>/businesses/create/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def post(self, request, trader_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            trader = TraderProfile.objects.get(id=trader_id)
+        except TraderProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Trader not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        business_name = request.data.get('business_name', '').strip()
+        if not business_name:
+            return Response({
+                'success': False,
+                'error': 'Business name is required'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        if TraderBusiness.objects.filter(trader=trader, business_name__iexact=business_name).exists():
+            return Response({
+                'success': False,
+                'error': f'Trader already has a business named "{business_name}"'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        serializer = TraderBusinessCreateSerializer(
+            data=request.data,
+            context={'trader_id': trader.id}
+        )
+        
+        if not serializer.is_valid():
+            return Response({
+                'success': False,
+                'errors': serializer.errors
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            business = BusinessService.create_business(
+                trader_id=trader.id,
+                data=serializer.validated_data
+            )
+        except Exception as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        from apps.management.models import AuditLog
+        AuditLog.objects.create(
+            user=staff.user,
+            user_type='authority',
+            action_type='create',
+            description=f'Created business "{business.business_name}" for trader {trader.trader_id_code}',
+            affected_entity='TraderBusiness',
+            affected_id=business.id,
+            success=True
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'Business "{business.business_name}" created successfully',
+            'business': TraderBusinessSerializer(business).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class AuthorityBusinessDetailView(APIView):
+    """
+    Get a specific business for a trader - Authority only.
+    
+    GET /api/v1/authority/traders/<trader_id>/businesses/<business_id>/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request, trader_id, business_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        except TraderBusiness.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Business not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if business.trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        serializer = TraderBusinessSerializer(business)
+        
+        return Response({
+            'success': True,
+            'business': serializer.data
+        }, status=status.HTTP_200_OK)
+
+
+class AuthorityBusinessUpdateView(APIView):
+    """
+    Update a business for a trader - Authority only.
+    
+    PUT /api/v1/authority/traders/<trader_id>/businesses/<business_id>/update/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def put(self, request, trader_id, business_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        except TraderBusiness.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Business not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if business.trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        business_name = request.data.get('business_name', '').strip()
+        if business_name:
+            if TraderBusiness.objects.filter(
+                trader_id=trader_id, 
+                business_name__iexact=business_name
+            ).exclude(id=business_id).exists():
+                return Response({
+                    'success': False,
+                    'error': f'Trader already has a business named "{business_name}"'
+                }, status=status.HTTP_400_BAD_REQUEST)
+        
+        serializer = TraderBusinessUpdateSerializer(
+            data=request.data,
+            context={
+                'business_id': business.id,
+                'trader_id': trader_id
+            }
+        )
+        
+        if not serializer.is_valid():
+            return Response({
+                'success': False,
+                'errors': serializer.errors
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        try:
+            updated_business = BusinessService.update_business(
+                business_id=business.id,
+                trader_id=trader_id,
+                data=serializer.validated_data
+            )
+        except Exception as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        from apps.management.models import AuditLog
+        AuditLog.objects.create(
+            user=staff.user,
+            user_type='authority',
+            action_type='update',
+            description=f'Updated business "{updated_business.business_name}" for trader {business.trader.trader_id_code}',
+            affected_entity='TraderBusiness',
+            affected_id=business.id,
+            success=True
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'Business "{updated_business.business_name}" updated successfully',
+            'business': TraderBusinessSerializer(updated_business).data
+        }, status=status.HTTP_200_OK)
+
+
+class AuthorityBusinessDeleteView(APIView):
+    """
+    Delete (deactivate) a business for a trader - Authority only.
+    
+    DELETE /api/v1/authority/traders/<trader_id>/businesses/<business_id>/delete/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def delete(self, request, trader_id, business_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        except TraderBusiness.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Business not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if business.trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        business_name = business.business_name
+        
+        try:
+            BusinessService.delete_business(
+                business_id=business.id,
+                trader_id=trader_id
+            )
+        except ValueError as e:
+            return Response({
+                'success': False,
+                'error': str(e)
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        from apps.management.models import AuditLog
+        AuditLog.objects.create(
+            user=staff.user,
+            user_type='authority',
+            action_type='delete',
+            description=f'Deleted business "{business_name}" for trader {business.trader.trader_id_code}',
+            affected_entity='TraderBusiness',
+            affected_id=business.id,
+            success=True
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'Business "{business_name}" removed successfully'
+        }, status=status.HTTP_200_OK)
+
+
+class AuthorityBusinessSetPrimaryView(APIView):
+    """
+    Set a business as primary for a trader - Authority only.
+    
+    POST /api/v1/authority/traders/<trader_id>/businesses/<business_id>/set-primary/
+    Requires P011 permission
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def post(self, request, trader_id, business_id):
+        if request.user.user_type != 'authority':
+            return Response({
+                'success': False,
+                'error': 'Access denied. Authority staff only.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            staff = request.user.authority_profile
+        except AuthorityProfile.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Staff profile not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P011'):
+            return Response({
+                'success': False,
+                'error': 'Permission denied. P011 required.'
+            }, status=status.HTTP_403_FORBIDDEN)
+        
+        try:
+            business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        except TraderBusiness.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': 'Business not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        
+        if not staff.has_permission('P018') and staff.assigned_zone:
+            if business.trader.assigned_zone != staff.assigned_zone:
+                return Response({
+                    'success': False,
+                    'error': 'Access denied. Trader not in your zone.'
+                }, status=status.HTTP_403_FORBIDDEN)
+        
+        if business.status != 'active':
+            return Response({
+                'success': False,
+                'error': 'Cannot set inactive business as primary'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        BusinessService.set_primary_business(business_id, trader_id)
+        
+        from apps.management.models import AuditLog
+        AuditLog.objects.create(
+            user=staff.user,
+            user_type='authority',
+            action_type='update',
+            description=f'Set "{business.business_name}" as primary business for trader {business.trader.trader_id_code}',
+            affected_entity='TraderBusiness',
+            affected_id=business.id,
+            success=True
+        )
+        
+        return Response({
+            'success': True,
+            'message': f'"{business.business_name}" is now the primary business'
         }, status=status.HTTP_200_OK)
 
 
@@ -1430,9 +1972,6 @@ class AuthorityTraderCreateView(APIView):
         
         data = request.data
         
-        # ============================================
-        # VALIDATION
-        # ============================================
         required_fields = ['full_name', 'phone_number', 'business_type']
         for field in required_fields:
             if not data.get(field):
@@ -1441,32 +1980,24 @@ class AuthorityTraderCreateView(APIView):
                     'error': f'{field} is required'
                 }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check if phone number already exists
         if User.objects.filter(phone_number=data['phone_number']).exists():
             return Response({
                 'success': False,
                 'error': 'Phone number already registered'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check if email exists (if provided)
         if data.get('email') and User.objects.filter(email=data['email']).exists():
             return Response({
                 'success': False,
                 'error': 'Email already registered'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # GENERATE 4-DIGIT PIN (Same as self-registration)
-        # ============================================
         import random
         generated_pin = ''.join(random.choices('0123456789', k=4))
         
-        # ============================================
-        # CREATE USER (Same as self-registration)
-        # ============================================
         user = User.objects.create_user(
             username=data['phone_number'],
-            password=generated_pin,          # RAW PIN - create_user hashes it
+            password=generated_pin,
             phone_number=data['phone_number'],
             full_name=data['full_name'],
             email=data.get('email', ''),
@@ -1474,12 +2005,8 @@ class AuthorityTraderCreateView(APIView):
             is_active=True
         )
         
-        # ============================================
-        # CREATE TRADER PROFILE
-        # ============================================
         trader_id = AuthService.generate_trader_id()
         
-        # Get or calculate category
         category = data.get('category')
         if not category:
             sales = data.get('estimated_sales', 0)
@@ -1490,10 +2017,8 @@ class AuthorityTraderCreateView(APIView):
                 sales, location, business_type, physical_setup
             )
         
-        # Get fixed levy
         levy = AuthService.get_fixed_levy(category)
         
-        # Determine assigned zone
         assigned_zone = staff.assigned_zone
         if data.get('location'):
             from .services import ZoneService
@@ -1501,7 +2026,6 @@ class AuthorityTraderCreateView(APIView):
             if auto_zone:
                 assigned_zone = auto_zone
         
-        # Create trader profile
         trader = TraderProfile.objects.create(
             user=user,
             trader_id_code=trader_id,
@@ -1519,9 +2043,6 @@ class AuthorityTraderCreateView(APIView):
             status='active'
         )
         
-        # ============================================
-        # LOG ZONE ASSIGNMENT
-        # ============================================
         if assigned_zone:
             try:
                 from .models import ZoneAssignmentLog
@@ -1541,9 +2062,6 @@ class AuthorityTraderCreateView(APIView):
             except Exception as e:
                 print(f"[Zone Log] Error: {e}")
         
-        # ============================================
-        # SEND PIN VIA SMS (Always sent)
-        # ============================================
         sms_message = (
             f"Welcome to DMS! Your account has been created. "
             f"Trader ID: {trader.trader_id_code}. "
@@ -1559,9 +2077,6 @@ class AuthorityTraderCreateView(APIView):
             recipient=user
         )
         
-        # ============================================
-        # SEND PIN VIA EMAIL (If email provided)
-        # ============================================
         if user.email:
             email_message = f"""
 Dear {user.full_name},
@@ -1601,9 +2116,6 @@ DMS Team
                 plain_message=email_message
             )
         
-        # ============================================
-        # LOG THE ACTION
-        # ============================================
         from apps.management.models import AuditLog
         AuditLog.objects.create(
             user=staff.user,
@@ -1621,9 +2133,6 @@ DMS Team
             }
         )
         
-        # ============================================
-        # RESPONSE - NO PIN RETURNED TO AUTHORITY
-        # ============================================
         return Response({
             'success': True,
             'message': f'Trader {trader.user.full_name} registered successfully. PIN sent to their phone and email.',
@@ -1649,8 +2158,6 @@ DMS Team
                 'fixed_monthly_levy': float(trader.fixed_monthly_levy),
                 'photo_url': trader.user.photo.url if trader.user.photo else None,
             }
-            # ❌ NO 'pin' field - Authority cannot see the PIN
-            # ❌ NO 'temporary_pin' field
         }, status=status.HTTP_201_CREATED)
 
 
@@ -1756,7 +2263,6 @@ class AuthorityTraderUpdateView(APIView):
         
         trader.save()
         
-        # ✅ FIXED: Direct AuditLog creation
         from apps.management.models import AuditLog
         AuditLog.objects.create(
             user=staff.user,
@@ -1846,7 +2352,6 @@ class AuthorityTraderDeleteView(APIView):
         trader.delete()
         user.delete()
         
-        # ✅ FIXED: Direct AuditLog creation
         from apps.management.models import AuditLog
         AuditLog.objects.create(
             user=staff.user,
@@ -1863,6 +2368,7 @@ class AuthorityTraderDeleteView(APIView):
             'message': 'Trader deleted successfully'
         }, status=status.HTTP_200_OK)
 
+
 class AuthorityTraderUploadPhotoView(APIView):
     """
     Upload trader photo - POST /api/v1/authority/traders/<id>/upload-photo/
@@ -1873,18 +2379,12 @@ class AuthorityTraderUploadPhotoView(APIView):
     permission_classes = [IsAuthenticated]
     
     def post(self, request, trader_id):
-        # ============================================
-        # CHECK USER TYPE
-        # ============================================
         if request.user.user_type != 'authority':
             return Response({
                 'success': False,
                 'error': 'Access denied. Authority staff only.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ============================================
-        # GET STAFF PROFILE
-        # ============================================
         try:
             staff = request.user.authority_profile
         except AuthorityProfile.DoesNotExist:
@@ -1893,18 +2393,12 @@ class AuthorityTraderUploadPhotoView(APIView):
                 'error': 'Staff profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # ============================================
-        # CHECK PERMISSION
-        # ============================================
         if not staff.has_permission('P011'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P011 required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ============================================
-        # GET TRADER
-        # ============================================
         try:
             trader = TraderProfile.objects.select_related('user').get(id=trader_id)
         except TraderProfile.DoesNotExist:
@@ -1913,9 +2407,6 @@ class AuthorityTraderUploadPhotoView(APIView):
                 'error': 'Trader not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # ============================================
-        # ZONE ACCESS CHECK
-        # ============================================
         if not staff.has_permission('P018') and staff.assigned_zone:
             if trader.assigned_zone != staff.assigned_zone:
                 return Response({
@@ -1923,9 +2414,6 @@ class AuthorityTraderUploadPhotoView(APIView):
                     'error': 'Access denied. Trader not in your zone.'
                 }, status=status.HTTP_403_FORBIDDEN)
         
-        # ============================================
-        # VALIDATE PHOTO
-        # ============================================
         photo = request.FILES.get('photo')
         if not photo:
             return Response({
@@ -1933,7 +2421,6 @@ class AuthorityTraderUploadPhotoView(APIView):
                 'error': 'No photo provided'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file type
         allowed_types = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp']
         if photo.content_type not in allowed_types:
             return Response({
@@ -1941,56 +2428,36 @@ class AuthorityTraderUploadPhotoView(APIView):
                 'error': f'Invalid file type. Allowed: {", ".join(allowed_types)}'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file size (5MB max)
         if photo.size > 5 * 1024 * 1024:
             return Response({
                 'success': False,
                 'error': 'File too large. Maximum 5MB'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # ============================================
-        # SAVE PHOTO TO USER
-        # ============================================
-        # Delete old photo if exists
         if trader.user.photo:
             try:
                 trader.user.photo.delete(save=False)
             except Exception as e:
                 print(f"[Photo] Error deleting old photo: {e}")
         
-        # Save new photo
         trader.user.photo = photo
         trader.user.save()
         
-        # ============================================
-        # REGENERATE ID CARD WITH NEW PHOTO
-        # ============================================
         id_card_regenerated = False
         try:
             from .id_card_services import IDCardService
-            
-            # Check if ID card exists
             from .models import IDCard
             id_card = IDCard.objects.filter(trader=trader).first()
             
             if id_card:
-                # Regenerate ID card with new photo
-                print(f"[Photo] Regenerating ID card for trader {trader.trader_id_code}")
                 IDCardService.generate_id_card(trader.id)
                 id_card_regenerated = True
             else:
-                # Generate new ID card
-                print(f"[Photo] Generating new ID card for trader {trader.trader_id_code}")
                 IDCardService.generate_id_card(trader.id)
                 id_card_regenerated = True
-                
         except Exception as e:
             print(f"[Photo] ID card regeneration error: {e}")
-            # Continue even if ID card generation fails
         
-        # ============================================
-        # LOG THE ACTION
-        # ============================================
         from apps.management.models import AuditLog
         AuditLog.objects.create(
             user=staff.user,
@@ -2007,9 +2474,6 @@ class AuthorityTraderUploadPhotoView(APIView):
             }
         )
         
-        # ============================================
-        # RESPONSE
-        # ============================================
         return Response({
             'success': True,
             'message': 'Photo uploaded successfully' + (' ID card updated!' if id_card_regenerated else ''),
@@ -2018,9 +2482,10 @@ class AuthorityTraderUploadPhotoView(APIView):
             'photo_type': photo.content_type,
             'id_card_updated': id_card_regenerated
         }, status=status.HTTP_200_OK)
-    
+
+
 # =========================
-# TRADER LOCATION TRACKING (Real-time via Cache)
+# TRADER LOCATION TRACKING
 # =========================
 
 TRADER_LOCATIONS_CACHE_KEY = 'trader_locations'
@@ -2223,15 +2688,8 @@ class GenerateIDCardView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
-# =========================
-# AUTHORITY - ID CARD MANAGEMENT (P013)
-# =========================
-
 class AuthorityGetIDCardView(APIView):
-    """
-    Authority get trader ID card - GET /api/v1/authority/traders/{trader_id}/id-card/
-    Requires P013 permission
-    """
+    """Authority get trader ID card - GET /api/v1/authority/traders/{trader_id}/id-card/"""
     permission_classes = [IsAuthenticated]
     
     def get(self, request, trader_id):
@@ -2263,7 +2721,6 @@ class AuthorityGetIDCardView(APIView):
                 'error': 'Trader not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Check zone access
         if not staff.has_permission('P018') and staff.assigned_zone:
             if trader.assigned_zone != staff.assigned_zone:
                 return Response({
@@ -2312,10 +2769,7 @@ class AuthorityGetIDCardView(APIView):
 
 
 class AuthorityGenerateIDCardView(APIView):
-    """
-    Authority generate ID card for trader - POST /api/v1/authority/traders/{trader_id}/id-card/generate/
-    Requires P013 permission
-    """
+    """Authority generate ID card for trader - POST /api/v1/authority/traders/{trader_id}/id-card/generate/"""
     permission_classes = [IsAuthenticated]
     
     def post(self, request, trader_id):
@@ -2347,7 +2801,6 @@ class AuthorityGenerateIDCardView(APIView):
                 'error': 'Trader not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Check zone access
         if not staff.has_permission('P018') and staff.assigned_zone:
             if trader.assigned_zone != staff.assigned_zone:
                 return Response({
@@ -2356,7 +2809,6 @@ class AuthorityGenerateIDCardView(APIView):
                 }, status=status.HTTP_403_FORBIDDEN)
         
         try:
-            # Generate ID card using the service
             id_card = IDCardService.generate_id_card(trader.id)
             
             return Response({
@@ -2382,10 +2834,7 @@ class AuthorityGenerateIDCardView(APIView):
 
 
 class AuthorityDownloadIDCardPDFView(APIView):
-    """
-    Authority download ID card PDF - GET /api/v1/authority/traders/{trader_id}/id-card/pdf/
-    Requires P013 permission
-    """
+    """Authority download ID card PDF - GET /api/v1/authority/traders/{trader_id}/id-card/pdf/"""
     permission_classes = [IsAuthenticated]
     
     def get(self, request, trader_id):
@@ -2417,7 +2866,6 @@ class AuthorityDownloadIDCardPDFView(APIView):
                 'error': 'Trader not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Check zone access
         if not staff.has_permission('P018') and staff.assigned_zone:
             if trader.assigned_zone != staff.assigned_zone:
                 return Response({
@@ -2429,12 +2877,10 @@ class AuthorityDownloadIDCardPDFView(APIView):
             id_card = IDCard.objects.get(trader=trader)
             
             if not id_card.card_pdf:
-                # Generate PDF using reportlab
                 buffer = io.BytesIO()
                 c = canvas.Canvas(buffer, pagesize=A5)
                 width, height = A5
                 
-                # Header
                 c.setFillColor(HexColor('#1A5F7A'))
                 c.rect(0, height - 50, width, 50, fill=1)
                 c.setFillColor(HexColor('#FFFFFF'))
@@ -2445,7 +2891,6 @@ class AuthorityDownloadIDCardPDFView(APIView):
                 c.setFont('Helvetica-Bold', 12)
                 c.drawCentredString(width/2, height - 70, "TRADER IDENTIFICATION CARD")
                 
-                # Trader details
                 y_pos = height - 100
                 details = [
                     ("Trader Name:", trader.user.full_name[:35]),
@@ -2463,7 +2908,6 @@ class AuthorityDownloadIDCardPDFView(APIView):
                     c.drawString(130, y_pos, value)
                     y_pos -= 18
                 
-                # Add QR code if available
                 if id_card.qr_code and id_card.qr_code.path and os.path.exists(id_card.qr_code.path):
                     try:
                         qr_img = PILImage.open(id_card.qr_code.path)
@@ -2474,7 +2918,6 @@ class AuthorityDownloadIDCardPDFView(APIView):
                     except:
                         pass
                 
-                # Footer
                 c.setFillColor(HexColor('#757575'))
                 c.setFont('Helvetica', 8)
                 c.drawCentredString(width/2, 20, f"Issued: {timezone.now().date().strftime('%d %B %Y')}")
@@ -2483,11 +2926,9 @@ class AuthorityDownloadIDCardPDFView(APIView):
                 c.save()
                 buffer.seek(0)
                 
-                # Save the PDF
                 id_card.card_pdf.save(f'id_card_{trader.trader_id_code}.pdf', ContentFile(buffer.getvalue()))
                 id_card.save()
             
-            # Return PDF file
             response = HttpResponse(id_card.card_pdf.read(), content_type='application/pdf')
             response['Content-Disposition'] = f'attachment; filename="ID_Card_{trader.trader_id_code}.pdf"'
             return response
@@ -2505,7 +2946,7 @@ class AuthorityDownloadIDCardPDFView(APIView):
 
 
 # =========================
-# AUTHORITY SCAN VERIFICATION VIEW - UPDATED WITH SEPARATE BASE64 VIEW
+# AUTHORITY SCAN VERIFICATION VIEWS
 # =========================
 
 try:
@@ -2518,22 +2959,10 @@ except ImportError:
 
 
 class AuthorityScanVerifyView(APIView):
-    """
-    Authority scan QR code to verify trader.
-    Supports: Manual entry, Image upload
-    
-    ENDPOINTS:
-    - GET  /api/v1/authority/scan-verify/<trader_id>/     - Manual entry
-    - POST /api/v1/authority/scan-verify/upload/          - Upload image file
-    """
+    """Authority scan QR code to verify trader."""
     permission_classes = [IsAuthenticated]
     
-    # ============================================
-    # HELPER METHODS
-    # ============================================
-    
     def _check_permission(self, user):
-        """Check if user has authority and P001 permission"""
         if user.user_type != 'authority':
             return False, 'Access denied. Authority only.'
         
@@ -2546,14 +2975,11 @@ class AuthorityScanVerifyView(APIView):
             return False, 'Staff profile not found.'
     
     def _extract_trader_id(self, data):
-        """Extract trader_id from QR code data - supports multiple formats"""
-        # Pattern 1: Direct DML-XXXXX-XX format
         pattern = r'DML-\d{5}-\d{2}'
         match = re.search(pattern, data)
         if match:
             return match.group(0)
         
-        # Pattern 2: JSON format
         try:
             import json
             json_data = json.loads(data)
@@ -2564,7 +2990,6 @@ class AuthorityScanVerifyView(APIView):
         except:
             pass
         
-        # Pattern 3: URL format with verify
         url_pattern = r'verify/(DML-\d{5}-\d{2})'
         match = re.search(url_pattern, data)
         if match:
@@ -2573,7 +2998,6 @@ class AuthorityScanVerifyView(APIView):
         return None
     
     def _decode_qr_from_file(self, image_file):
-        """Decode QR code from uploaded file using pyzbar"""
         if not QR_CODE_AVAILABLE:
             return None
         
@@ -2593,7 +3017,6 @@ class AuthorityScanVerifyView(APIView):
             return None
     
     def _verify_trader(self, trader_id, request):
-        """Core verification logic - reusable"""
         try:
             trader = TraderProfile.objects.select_related('user').get(
                 trader_id_code=trader_id
@@ -2605,7 +3028,6 @@ class AuthorityScanVerifyView(APIView):
                 'error_code': 'TRADER_NOT_FOUND'
             }
         
-        # Check zone access for authority
         if request.user.user_type == 'authority':
             staff = request.user.authority_profile
             if not staff.has_permission('P018') and staff.assigned_zone:
@@ -2619,14 +3041,12 @@ class AuthorityScanVerifyView(APIView):
         today = timezone.now().date()
         thirty_days_ago = today - timedelta(days=30)
         
-        # Today's payment - using payment_for_date instead of payment_date
         today_payment = Payment.objects.filter(
             trader=trader,
             status='completed',
             payment_for_date=today
         ).first()
         
-        # Payment history (30 days)
         payment_history = Payment.objects.filter(
             trader=trader,
             status='completed',
@@ -2683,7 +3103,6 @@ class AuthorityScanVerifyView(APIView):
         }
     
     def _log_verification(self, request, trader_id, method, success=True):
-        """Log verification action to audit log"""
         try:
             from apps.management.models import AuditLog
             
@@ -2704,17 +3123,8 @@ class AuthorityScanVerifyView(APIView):
             )
         except Exception as e:
             print(f"[Audit Log] Error: {e}")
-
-    # ============================================
-    # 1. MANUAL ENTRY - GET
-    # ============================================
     
     def get(self, request, trader_id):
-        """
-        Manual entry verification
-        GET /api/v1/authority/scan-verify/<trader_id>/
-        """
-        # Check permission
         has_permission, error = self._check_permission(request.user)
         if not has_permission:
             return Response({
@@ -2722,7 +3132,6 @@ class AuthorityScanVerifyView(APIView):
                 'error': error
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Validate trader_id format
         if not re.match(r'^DML-\d{5}-\d{2}$', trader_id):
             return Response({
                 'success': False,
@@ -2730,10 +3139,8 @@ class AuthorityScanVerifyView(APIView):
                 'error_code': 'INVALID_FORMAT'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Verify trader
         result = self._verify_trader(trader_id, request)
         
-        # Log
         self._log_verification(
             request, 
             trader_id, 
@@ -2746,17 +3153,8 @@ class AuthorityScanVerifyView(APIView):
             return Response(result, status=status_code)
         
         return Response(result, status=status.HTTP_200_OK)
-
-    # ============================================
-    # 2. IMAGE UPLOAD - POST
-    # ============================================
     
     def post(self, request):
-        """
-        Upload image containing QR code
-        POST /api/v1/authority/scan-verify/upload/
-        """
-        # Check QR library availability
         if not QR_CODE_AVAILABLE:
             return Response({
                 'success': False,
@@ -2764,7 +3162,6 @@ class AuthorityScanVerifyView(APIView):
                 'error_code': 'QR_LIBRARY_MISSING'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
-        # Check permission
         has_permission, error = self._check_permission(request.user)
         if not has_permission:
             return Response({
@@ -2772,7 +3169,6 @@ class AuthorityScanVerifyView(APIView):
                 'error': error
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Validate file
         if 'image' not in request.FILES:
             return Response({
                 'success': False,
@@ -2782,7 +3178,6 @@ class AuthorityScanVerifyView(APIView):
         
         image_file = request.FILES['image']
         
-        # Validate file type
         allowed_types = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp']
         if image_file.content_type not in allowed_types:
             return Response({
@@ -2791,7 +3186,6 @@ class AuthorityScanVerifyView(APIView):
                 'error_code': 'INVALID_FILE_TYPE'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file size (max 5MB)
         if image_file.size > 5 * 1024 * 1024:
             return Response({
                 'success': False,
@@ -2800,7 +3194,6 @@ class AuthorityScanVerifyView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
         
         try:
-            # Decode QR code
             trader_id = self._decode_qr_from_file(image_file)
             
             if not trader_id:
@@ -2810,10 +3203,8 @@ class AuthorityScanVerifyView(APIView):
                     'error_code': 'QR_CODE_NOT_FOUND'
                 }, status=status.HTTP_400_BAD_REQUEST)
             
-            # Verify trader
             result = self._verify_trader(trader_id, request)
             
-            # Log
             self._log_verification(
                 request,
                 trader_id,
@@ -2835,23 +3226,11 @@ class AuthorityScanVerifyView(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-# ============================================
-# AUTHORITY SCAN VERIFY - BASE64 VIEW (SEPARATE)
-# ============================================
-
 class AuthorityScanVerifyBase64View(APIView):
-    """
-    Upload base64 image containing QR code
-    POST /api/v1/authority/scan-verify/base64/
-    """
+    """Upload base64 image containing QR code"""
     permission_classes = [IsAuthenticated]
     
-    # ============================================
-    # HELPER METHODS
-    # ============================================
-    
     def _check_permission(self, user):
-        """Check if user has authority and P001 permission"""
         if user.user_type != 'authority':
             return False, 'Access denied. Authority only.'
         
@@ -2864,14 +3243,11 @@ class AuthorityScanVerifyBase64View(APIView):
             return False, 'Staff profile not found.'
     
     def _extract_trader_id(self, data):
-        """Extract trader_id from QR code data - supports multiple formats"""
-        # Pattern 1: Direct DML-XXXXX-XX format
         pattern = r'DML-\d{5}-\d{2}'
         match = re.search(pattern, data)
         if match:
             return match.group(0)
         
-        # Pattern 2: JSON format
         try:
             import json
             json_data = json.loads(data)
@@ -2882,7 +3258,6 @@ class AuthorityScanVerifyBase64View(APIView):
         except:
             pass
         
-        # Pattern 3: URL format with verify
         url_pattern = r'verify/(DML-\d{5}-\d{2})'
         match = re.search(url_pattern, data)
         if match:
@@ -2891,19 +3266,15 @@ class AuthorityScanVerifyBase64View(APIView):
         return None
     
     def _decode_qr_from_base64(self, base64_string):
-        """Decode QR code from base64 string"""
         if not QR_CODE_AVAILABLE:
             return None
         
         try:
-            # Remove data URL prefix if present
             if 'base64,' in base64_string:
                 base64_string = base64_string.split('base64,')[1]
             
-            # Handle possible whitespace
             base64_string = base64_string.strip()
             
-            # Decode base64
             image_data = base64.b64decode(base64_string)
             image_file = BytesIO(image_data)
             
@@ -2922,7 +3293,6 @@ class AuthorityScanVerifyBase64View(APIView):
             return None
     
     def _verify_trader(self, trader_id, request):
-        """Core verification logic - reusable"""
         try:
             trader = TraderProfile.objects.select_related('user').get(
                 trader_id_code=trader_id
@@ -2934,7 +3304,6 @@ class AuthorityScanVerifyBase64View(APIView):
                 'error_code': 'TRADER_NOT_FOUND'
             }
         
-        # Check zone access for authority
         if request.user.user_type == 'authority':
             staff = request.user.authority_profile
             if not staff.has_permission('P018') and staff.assigned_zone:
@@ -2948,14 +3317,12 @@ class AuthorityScanVerifyBase64View(APIView):
         today = timezone.now().date()
         thirty_days_ago = today - timedelta(days=30)
         
-        # Today's payment - using payment_for_date instead of payment_date
         today_payment = Payment.objects.filter(
             trader=trader,
             status='completed',
             payment_for_date=today
         ).first()
         
-        # Payment history (30 days)
         payment_history = Payment.objects.filter(
             trader=trader,
             status='completed',
@@ -3012,7 +3379,6 @@ class AuthorityScanVerifyBase64View(APIView):
         }
     
     def _log_verification(self, request, trader_id, method, success=True):
-        """Log verification action to audit log"""
         try:
             from apps.management.models import AuditLog
             
@@ -3033,17 +3399,8 @@ class AuthorityScanVerifyBase64View(APIView):
             )
         except Exception as e:
             print(f"[Audit Log] Error: {e}")
-
-    # ============================================
-    # BASE64 UPLOAD - POST
-    # ============================================
     
     def post(self, request):
-        """
-        Upload base64 image containing QR code
-        POST /api/v1/authority/scan-verify/base64/
-        """
-        # Check QR library availability
         if not QR_CODE_AVAILABLE:
             return Response({
                 'success': False,
@@ -3051,7 +3408,6 @@ class AuthorityScanVerifyBase64View(APIView):
                 'error_code': 'QR_LIBRARY_MISSING'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
-        # Check permission
         has_permission, error = self._check_permission(request.user)
         if not has_permission:
             return Response({
@@ -3059,7 +3415,6 @@ class AuthorityScanVerifyBase64View(APIView):
                 'error': error
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Validate request
         image_data = request.data.get('image')
         if not image_data:
             return Response({
@@ -3068,7 +3423,6 @@ class AuthorityScanVerifyBase64View(APIView):
                 'error_code': 'NO_DATA'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate base64 format (basic check)
         if not isinstance(image_data, str) or len(image_data) < 100:
             return Response({
                 'success': False,
@@ -3077,7 +3431,6 @@ class AuthorityScanVerifyBase64View(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
         
         try:
-            # Decode QR from base64
             trader_id = self._decode_qr_from_base64(image_data)
             
             if not trader_id:
@@ -3087,10 +3440,8 @@ class AuthorityScanVerifyBase64View(APIView):
                     'error_code': 'QR_CODE_NOT_FOUND'
                 }, status=status.HTTP_400_BAD_REQUEST)
             
-            # Verify trader
             result = self._verify_trader(trader_id, request)
             
-            # Log
             self._log_verification(
                 request,
                 trader_id,
@@ -3116,6 +3467,8 @@ class AuthorityScanVerifyBase64View(APIView):
                 'error': f'Failed to process image: {str(e)}',
                 'error_code': 'PROCESSING_ERROR'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 # =========================
 # ZONE MANAGEMENT - ADMIN
 # =========================
@@ -3903,14 +4256,13 @@ class PaymentModeDetailView(APIView):
             'message': f'Payment mode "{mode.name}" deleted successfully'
         }, status=status.HTTP_200_OK)
 
+
 # =========================
 # AUTHORITY PROFILE VIEWS
 # =========================
 
 class AuthorityProfileView(APIView):
-    """
-    Get/Update authority profile - GET/PUT /api/v1/authority/profile/
-    """
+    """Get/Update authority profile - GET/PUT /api/v1/authority/profile/"""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -3952,7 +4304,6 @@ class AuthorityProfileView(APIView):
         
         data = request.data
         
-        # Update fields
         if 'full_name' in data:
             staff.full_name = data['full_name']
             staff.user.full_name = data['full_name']
@@ -3999,12 +4350,8 @@ class AuthorityProfileView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# apps/core/views.py - AuthorityProfilePhotoView
-
 class AuthorityProfilePhotoView(APIView):
-    """
-    Upload authority profile photo - POST /api/v1/authority/profile/photo/
-    """
+    """Upload authority profile photo - POST /api/v1/authority/profile/photo/"""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -4029,7 +4376,6 @@ class AuthorityProfilePhotoView(APIView):
                 'error': 'No photo provided'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file type
         allowed_types = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp']
         if photo.content_type not in allowed_types:
             return Response({
@@ -4037,18 +4383,15 @@ class AuthorityProfilePhotoView(APIView):
                 'error': f'Invalid file type. Allowed: {", ".join(allowed_types)}'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file size (5MB max)
         if photo.size > 5 * 1024 * 1024:
             return Response({
                 'success': False,
                 'error': 'File too large. Maximum 5MB'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Save the photo
         staff.user.photo = photo
         staff.user.save()
         
-        # Log the action
         from apps.management.models import AuditLog
         AuditLog.objects.create(
             user=request.user,
@@ -4060,13 +4403,12 @@ class AuthorityProfilePhotoView(APIView):
             success=True
         )
         
-        # Return the photo URL
         photo_url = staff.user.photo.url if staff.user.photo else None
         
         return Response({
             'success': True,
             'message': 'Photo uploaded successfully',
-            'photo_url': photo_url  # This will be like "/media/users/photos/DSC04482_06tyauN.JPG"
+            'photo_url': photo_url
         }, status=status.HTTP_200_OK)
 
 
@@ -4075,9 +4417,7 @@ class AuthorityProfilePhotoView(APIView):
 # =========================
 
 class AdminProfileView(APIView):
-    """
-    Get/Update admin profile - GET/PUT /api/v1/admin/profile/
-    """
+    """Get/Update admin profile - GET/PUT /api/v1/admin/profile/"""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -4095,8 +4435,6 @@ class AdminProfileView(APIView):
                 'error': 'Admin profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Admin doesn't have employee_id or permissions like authority
-        # Return user data + admin role
         data = {
             'id': request.user.id,
             'username': request.user.username,
@@ -4163,9 +4501,7 @@ class AdminProfileView(APIView):
 
 
 class AdminProfilePhotoView(APIView):
-    """
-    Upload admin profile photo - POST /api/v1/admin/profile/photo/
-    """
+    """Upload admin profile photo - POST /api/v1/admin/profile/photo/"""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -4217,14 +4553,11 @@ class AdminProfilePhotoView(APIView):
 
 
 # =========================
-# AUTHORITY STAFF - GET PROFILE BY ID (For viewing other staff)
+# AUTHORITY STAFF - GET PROFILE BY ID
 # =========================
 
 class AuthorityStaffProfileView(APIView):
-    """
-    Get authority staff profile by ID - GET /api/v1/authority/staff/{staff_id}/profile/
-    For supervisors/managers to view staff details
-    """
+    """Get authority staff profile by ID - GET /api/v1/authority/staff/{staff_id}/profile/"""
     permission_classes = [IsAuthenticated]
     
     def get(self, request, staff_id):
@@ -4242,7 +4575,6 @@ class AuthorityStaffProfileView(APIView):
                 'error': 'Staff profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Check if user has permission to view staff
         if not staff.has_permission('P015') and not staff.has_permission('P018'):
             return Response({
                 'success': False,
@@ -4257,7 +4589,6 @@ class AuthorityStaffProfileView(APIView):
                 'error': 'Staff not found'
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Zone check
         if not staff.has_permission('P018') and staff.assigned_zone:
             if target_staff.assigned_zone != staff.assigned_zone:
                 return Response({

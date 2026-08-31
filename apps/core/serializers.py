@@ -1,4 +1,4 @@
-# apps/core/serializers.py - COMPLETE CLEAN VERSION (No Declaration)
+# apps/core/serializers.py - COMPLETE WITH BUSINESS SUPPORT
 
 from rest_framework import serializers
 from django.contrib.auth.hashers import make_password
@@ -6,7 +6,7 @@ from .models import (
     User, TraderProfile, AuthorityProfile, AdminProfile,
     IDCard, OTP,
     LevyCategory, PenaltyConfig, PaymentMode, 
-    Zone, ZoneAssignmentLog
+    Zone, ZoneAssignmentLog, TraderBusiness
 )
 
 
@@ -23,21 +23,165 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 # =========================
-# TRADER SERIALIZERS
+# TRADER BUSINESS SERIALIZERS (NEW)
+# =========================
+
+class TraderBusinessSerializer(serializers.ModelSerializer):
+    """Serializer for trader businesses"""
+    category_display = serializers.CharField(source='get_category_display', read_only=True)
+    business_type_display = serializers.CharField(source='get_business_type_display', read_only=True)
+    physical_setup_display = serializers.CharField(source='get_physical_setup_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    daily_levy_formatted = serializers.SerializerMethodField()
+    monthly_levy_formatted = serializers.SerializerMethodField()
+    monthly_completion = serializers.SerializerMethodField()
+    monthly_status = serializers.SerializerMethodField()
+    has_paid_today = serializers.SerializerMethodField()
+    has_excuse_today = serializers.SerializerMethodField()
+    is_compliant_today = serializers.SerializerMethodField()
+    suggested_category = serializers.SerializerMethodField()
+    business_description = serializers.SerializerMethodField()
+    
+    class Meta:
+        model = TraderBusiness
+        fields = [
+            'id', 'business_name', 'business_type', 'business_type_display',
+            'physical_setup', 'physical_setup_display', 'location',
+            'category', 'category_display', 'fixed_daily_levy', 'daily_levy_formatted',
+            'fixed_monthly_levy', 'monthly_levy_formatted', 'payment_mode',
+            'status', 'status_display', 'is_primary',
+            'total_days_paid', 'total_days_excused', 'last_payment_date',
+            'estimated_sales', 'created_at', 'updated_at',
+            'assigned_zone', 'registration_date',
+            # Monthly tracking
+            'current_month_days_paid', 'current_month_days_excused',
+            'monthly_completion', 'monthly_status',
+            # Today's status
+            'has_paid_today', 'has_excuse_today', 'is_compliant_today',
+            # Helpers
+            'suggested_category', 'business_description'
+        ]
+        read_only_fields = [
+            'id', 'created_at', 'updated_at', 'total_days_paid',
+            'total_days_excused', 'last_payment_date',
+            'current_month_days_paid', 'current_month_days_excused'
+        ]
+    
+    def get_daily_levy_formatted(self, obj):
+        return f"{obj.fixed_daily_levy:,.0f} TZS"
+    
+    def get_monthly_levy_formatted(self, obj):
+        return f"{obj.fixed_monthly_levy:,.0f} TZS"
+    
+    def get_monthly_completion(self, obj):
+        return obj.get_monthly_completion()
+    
+    def get_monthly_status(self, obj):
+        return obj.get_monthly_status()
+    
+    def get_has_paid_today(self, obj):
+        from django.utils import timezone
+        return obj.has_paid_on_date(timezone.now().date())
+    
+    def get_has_excuse_today(self, obj):
+        from django.utils import timezone
+        return obj.has_excuse_on_date(timezone.now().date())
+    
+    def get_is_compliant_today(self, obj):
+        from django.utils import timezone
+        return obj.is_compliant_on_date(timezone.now().date())
+    
+    def get_suggested_category(self, obj):
+        return obj.suggest_category()
+    
+    def get_business_description(self, obj):
+        return obj.get_business_description()
+
+
+class TraderBusinessCreateSerializer(serializers.Serializer):
+    """Serializer for creating a business"""
+    business_name = serializers.CharField(max_length=200)
+    business_type = serializers.ChoiceField(choices=TraderBusiness.BUSINESS_TYPES)
+    physical_setup = serializers.ChoiceField(choices=TraderBusiness.PHYSICAL_SETUP)
+    location = serializers.CharField(max_length=200, required=False, allow_blank=True)
+    category = serializers.ChoiceField(choices=TraderBusiness.CATEGORIES, required=False)
+    estimated_sales = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, default=0)
+    payment_mode = serializers.ChoiceField(choices=TraderBusiness.PAYMENT_MODES, required=False, default='daily')
+    is_primary = serializers.BooleanField(required=False, default=False)
+    
+    def validate_business_name(self, value):
+        # Check if business name is unique for this trader
+        trader_id = self.context.get('trader_id')
+        if trader_id and TraderBusiness.objects.filter(
+            trader_id=trader_id, 
+            business_name__iexact=value
+        ).exists():
+            raise serializers.ValidationError("You already have a business with this name")
+        return value.strip()
+
+
+class TraderBusinessUpdateSerializer(serializers.Serializer):
+    """Serializer for updating a business"""
+    business_name = serializers.CharField(max_length=200, required=False)
+    business_type = serializers.ChoiceField(choices=TraderBusiness.BUSINESS_TYPES, required=False)
+    physical_setup = serializers.ChoiceField(choices=TraderBusiness.PHYSICAL_SETUP, required=False)
+    location = serializers.CharField(max_length=200, required=False, allow_blank=True)
+    category = serializers.ChoiceField(choices=TraderBusiness.CATEGORIES, required=False)
+    estimated_sales = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    payment_mode = serializers.ChoiceField(choices=TraderBusiness.PAYMENT_MODES, required=False)
+    status = serializers.ChoiceField(choices=TraderBusiness.STATUS, required=False)
+    
+    def validate_business_name(self, value):
+        if value:
+            business_id = self.context.get('business_id')
+            trader_id = self.context.get('trader_id')
+            if business_id and trader_id:
+                existing = TraderBusiness.objects.filter(
+                    trader_id=trader_id,
+                    business_name__iexact=value
+                ).exclude(id=business_id).exists()
+                if existing:
+                    raise serializers.ValidationError("You already have a business with this name")
+        return value
+
+
+class SetPrimaryBusinessSerializer(serializers.Serializer):
+    """Serializer for setting a business as primary"""
+    business_id = serializers.IntegerField()
+
+
+class BusinessPaymentSelectionSerializer(serializers.Serializer):
+    """Serializer for selecting businesses to pay"""
+    business_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        help_text="List of business IDs to pay for. If empty, pay for all active businesses."
+    )
+    
+    def validate_business_ids(self, value):
+        if value and len(value) == 0:
+            raise serializers.ValidationError("At least one business ID is required")
+        return value
+
+
+# =========================
+# TRADER SERIALIZERS - UPDATED
 # =========================
 
 class TraderRegisterSerializer(serializers.Serializer):
     """Serializer for trader registration (self registration)
     
     NOTE: PIN is generated by the system, not provided by user
+    UPDATED: Now supports business creation during registration
     """
     full_name = serializers.CharField(max_length=100)
     phone_number = serializers.CharField(max_length=20)
     email = serializers.EmailField(required=False, allow_blank=True)
-    business_type = serializers.ChoiceField(choices=TraderProfile.BUSINESS_TYPES)
-    physical_setup = serializers.ChoiceField(choices=TraderProfile.PHYSICAL_SETUP)
+    business_type = serializers.ChoiceField(choices=TraderBusiness.BUSINESS_TYPES)
+    physical_setup = serializers.ChoiceField(choices=TraderBusiness.PHYSICAL_SETUP)
     estimated_sales = serializers.DecimalField(max_digits=12, decimal_places=2)
     location = serializers.CharField(max_length=200)
+    business_name = serializers.CharField(max_length=200, required=False, allow_blank=True)
     
     def validate_phone_number(self, value):
         if User.objects.filter(phone_number=value).exists():
@@ -54,17 +198,19 @@ class TraderAssistedRegisterSerializer(serializers.Serializer):
     """Serializer for assisted registration (by Authority)
     
     NOTE: PIN is generated by the system, not provided by user
+    UPDATED: Now supports business creation during registration
     """
     full_name = serializers.CharField(max_length=100)
     phone_number = serializers.CharField(max_length=20)
     email = serializers.EmailField(required=False, allow_blank=True)
-    business_type = serializers.ChoiceField(choices=TraderProfile.BUSINESS_TYPES)
-    physical_setup = serializers.ChoiceField(choices=TraderProfile.PHYSICAL_SETUP)
+    business_type = serializers.ChoiceField(choices=TraderBusiness.BUSINESS_TYPES)
+    physical_setup = serializers.ChoiceField(choices=TraderBusiness.PHYSICAL_SETUP)
     estimated_sales = serializers.DecimalField(max_digits=12, decimal_places=2)
     location = serializers.CharField(max_length=200)
     photo = serializers.ImageField(required=False, allow_null=True)
-    category = serializers.ChoiceField(choices=TraderProfile.CATEGORIES, required=False)
+    category = serializers.ChoiceField(choices=TraderBusiness.CATEGORIES, required=False)
     assigned_zone = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    business_name = serializers.CharField(max_length=200, required=False, allow_blank=True)
     
     def validate_phone_number(self, value):
         if User.objects.filter(phone_number=value).exists():
@@ -73,15 +219,23 @@ class TraderAssistedRegisterSerializer(serializers.Serializer):
 
 
 class TraderProfileSerializer(serializers.ModelSerializer):
-    """Trader Profile Serializer - UPDATED with fixed levy fields"""
+    """Trader Profile Serializer - UPDATED with business support"""
     user = UserSerializer(read_only=True)
     full_name = serializers.CharField(source='user.full_name', read_only=True)
     phone_number = serializers.CharField(source='user.phone_number', read_only=True)
     email = serializers.EmailField(source='user.email', read_only=True)
     photo = serializers.ImageField(source='user.photo', read_only=True)
     
+    # Current levy (smart - handles single or multiple businesses)
     current_levy = serializers.SerializerMethodField()
     levy_display = serializers.SerializerMethodField()
+    
+    # Business summary
+    businesses = serializers.SerializerMethodField()
+    business_count = serializers.SerializerMethodField()
+    has_multiple_businesses = serializers.SerializerMethodField()
+    total_daily_levy = serializers.SerializerMethodField()
+    total_monthly_levy = serializers.SerializerMethodField()
     
     class Meta:
         model = TraderProfile
@@ -92,12 +246,17 @@ class TraderProfileSerializer(serializers.ModelSerializer):
             'registration_method', 'assigned_zone', 'created_at', 'updated_at',
             'fixed_daily_levy', 'fixed_monthly_levy',
             'missed_days', 'excused_days', 'last_payment_date',
-            'current_levy', 'levy_display'
+            'current_levy', 'levy_display',
+            # NEW BUSINESS FIELDS
+            'businesses', 'business_count', 'has_multiple_businesses',
+            'total_daily_levy', 'total_monthly_levy'
         ]
         read_only_fields = [
             'trader_id_code', 'registration_date', 'created_at', 'updated_at',
             'fixed_daily_levy', 'fixed_monthly_levy',
-            'missed_days', 'excused_days', 'last_payment_date'
+            'missed_days', 'excused_days', 'last_payment_date',
+            'businesses', 'business_count', 'has_multiple_businesses',
+            'total_daily_levy', 'total_monthly_levy'
         ]
     
     def get_current_levy(self, obj):
@@ -105,10 +264,25 @@ class TraderProfileSerializer(serializers.ModelSerializer):
     
     def get_levy_display(self, obj):
         return obj.get_levy_display()
+    
+    def get_businesses(self, obj):
+        return TraderBusinessSerializer(obj.get_active_businesses(), many=True).data
+    
+    def get_business_count(self, obj):
+        return obj.get_business_count()
+    
+    def get_has_multiple_businesses(self, obj):
+        return obj.has_multiple_businesses()
+    
+    def get_total_daily_levy(self, obj):
+        return float(obj.get_total_daily_levy())
+    
+    def get_total_monthly_levy(self, obj):
+        return float(obj.get_total_monthly_levy())
 
 
 class TraderProfileUpdateSerializer(serializers.ModelSerializer):
-    """Update Trader Profile - UPDATED"""
+    """Update Trader Profile - UPDATED with business support"""
     class Meta:
         model = TraderProfile
         fields = [
@@ -117,11 +291,19 @@ class TraderProfileUpdateSerializer(serializers.ModelSerializer):
         ]
 
 
+class TraderBusinessSummarySerializer(serializers.Serializer):
+    """Serializer for trader business summary"""
+    total_businesses = serializers.IntegerField()
+    active_businesses = serializers.IntegerField()
+    total_daily_levy = serializers.DecimalField(max_digits=12, decimal_places=2)
+    total_monthly_levy = serializers.DecimalField(max_digits=12, decimal_places=2)
+    businesses = TraderBusinessSerializer(many=True)
+    has_multiple = serializers.BooleanField()
+
+
 # =========================
 # AUTHORITY STAFF SERIALIZERS
 # =========================
-
-# apps/core/serializers.py
 
 class AuthorityProfileSerializer(serializers.ModelSerializer):
     """Authority Profile Serializer - For viewing staff details"""
@@ -135,7 +317,7 @@ class AuthorityProfileSerializer(serializers.ModelSerializer):
             'id', 'employee_id', 'user_id', 'username', 'full_name', 'email',
             'phone_number', 'role_title', 'department', 'permissions',
             'assigned_zone', 'supervisor_id', 'is_active', 'last_login_ip',
-            'last_activity', 'created_at', 'updated_at', 'photo_url'  # Added photo_url
+            'last_activity', 'created_at', 'updated_at', 'photo_url'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at', 'last_login_ip', 'last_activity']
     
@@ -143,11 +325,11 @@ class AuthorityProfileSerializer(serializers.ModelSerializer):
         """Get the photo URL from the associated user"""
         if obj.user and obj.user.photo:
             try:
-                # Return the URL of the photo
                 return obj.user.photo.url
             except Exception:
                 return None
         return None
+
 
 class AuthorityProfileCreateSerializer(serializers.Serializer):
     """Serializer for creating new authority staff (Admin only)
@@ -435,24 +617,45 @@ class ChangePasswordSerializer(serializers.Serializer):
 
 
 # =========================
-# ID CARD SERIALIZER
+# ID CARD SERIALIZER - UPDATED WITH BUSINESS
 # =========================
 
 class IDCardSerializer(serializers.ModelSerializer):
-    """ID Card Serializer"""
+    """ID Card Serializer - UPDATED with business info"""
     trader_id = serializers.CharField(source='trader.trader_id_code', read_only=True)
     trader_name = serializers.CharField(source='trader.user.full_name', read_only=True)
-    category = serializers.CharField(source='trader.category', read_only=True)
     phone_number = serializers.CharField(source='trader.user.phone_number', read_only=True)
     location = serializers.CharField(source='trader.location', read_only=True)
+    
+    # Business info
+    businesses = serializers.SerializerMethodField()
+    business_count = serializers.SerializerMethodField()
+    primary_business = serializers.SerializerMethodField()
     
     class Meta:
         model = IDCard
         fields = [
             'card_number', 'trader_id', 'trader_name', 'phone_number',
             'location', 'category', 'qr_code', 'card_pdf',
-            'issue_date', 'expiry_date', 'status'
+            'issue_date', 'expiry_date', 'status',
+            # NEW BUSINESS FIELDS
+            'businesses', 'business_count', 'primary_business'
         ]
+    
+    def get_businesses(self, obj):
+        from .serializers import TraderBusinessSerializer
+        businesses = obj.trader.get_active_businesses()
+        return TraderBusinessSerializer(businesses, many=True).data
+    
+    def get_business_count(self, obj):
+        return obj.trader.get_business_count()
+    
+    def get_primary_business(self, obj):
+        primary = obj.trader.get_primary_business()
+        if primary:
+            from .serializers import TraderBusinessSerializer
+            return TraderBusinessSerializer(primary).data
+        return None
 
 
 # =========================
@@ -476,3 +679,22 @@ class AdminProfileSerializer(serializers.ModelSerializer):
 class PermissionsListSerializer(serializers.Serializer):
     """List of all available permissions"""
     permissions = serializers.ListField(child=serializers.DictField())
+
+
+# =========================
+# SUMMARY OF NEW SERIALIZERS
+# =========================
+"""
+NEW BUSINESS SERIALIZERS:
+- TraderBusinessSerializer - Full business details
+- TraderBusinessCreateSerializer - Create new business
+- TraderBusinessUpdateSerializer - Update business
+- SetPrimaryBusinessSerializer - Set primary business
+- BusinessPaymentSelectionSerializer - Select businesses to pay
+
+UPDATED SERIALIZERS:
+- TraderRegisterSerializer - Added business_name field
+- TraderAssistedRegisterSerializer - Added business_name field
+- TraderProfileSerializer - Added businesses, business_count, has_multiple_businesses, total_daily_levy, total_monthly_levy
+- IDCardSerializer - Added businesses, business_count, primary_business
+"""

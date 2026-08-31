@@ -1,4 +1,4 @@
-# apps/core/urls.py - COMPLETE FIXED WITH CORRECT ORDER
+# apps/core/urls.py - COMPLETE WITH BUSINESS SUPPORT (CORRECTED)
 
 from django.urls import path
 from . import views
@@ -23,7 +23,7 @@ urlpatterns = [
     path('authority/auth/login/', views.AuthorityLoginView.as_view(), name='authority-login'),
     
     # =========================
-    # TRADER
+    # TRADER - DASHBOARD & PROFILE
     # =========================
     path('trader/dashboard/', views.TraderDashboardView.as_view(), name='trader-dashboard'),
     path('trader/profile/', views.TraderProfileView.as_view(), name='trader-profile'),
@@ -31,6 +31,13 @@ urlpatterns = [
     path('trader/change-pin/', views.ChangePinView.as_view(), name='change-pin'),
     path('trader/id-card/', views.GetIDCardView.as_view(), name='get-id-card'),
     path('trader/id-card/generate/', views.GenerateIDCardView.as_view(), name='generate-id-card'),
+    
+    # =========================
+    # TRADER - BUSINESS (READ ONLY)
+    # =========================
+    path('trader/businesses/', views.TraderBusinessListView.as_view(), name='trader-businesses'),
+    path('trader/businesses/<int:business_id>/', views.TraderBusinessDetailView.as_view(), name='trader-business-detail'),
+    path('trader/businesses/payment-summary/', views.BusinessPaymentSummaryView.as_view(), name='business-payment-summary'),
     
     # =========================
     # ADMIN - STAFF MANAGEMENT
@@ -50,6 +57,16 @@ urlpatterns = [
     path('authority/traders/<int:trader_id>/update/', views.AuthorityTraderUpdateView.as_view(), name='authority-traders-update'),
     path('authority/traders/<int:trader_id>/delete/', views.AuthorityTraderDeleteView.as_view(), name='authority-traders-delete'),
     path('authority/traders/<int:trader_id>/upload-photo/', views.AuthorityTraderUploadPhotoView.as_view(), name='authority-traders-upload-photo'),
+    
+    # =========================
+    # AUTHORITY - BUSINESS MANAGEMENT (Full CRUD - P011)
+    # =========================
+    path('authority/traders/<int:trader_id>/businesses/', views.AuthorityBusinessListView.as_view(), name='authority-business-list'),
+    path('authority/traders/<int:trader_id>/businesses/create/', views.AuthorityBusinessCreateView.as_view(), name='authority-business-create'),
+    path('authority/traders/<int:trader_id>/businesses/<int:business_id>/', views.AuthorityBusinessDetailView.as_view(), name='authority-business-detail'),
+    path('authority/traders/<int:trader_id>/businesses/<int:business_id>/update/', views.AuthorityBusinessUpdateView.as_view(), name='authority-business-update'),
+    path('authority/traders/<int:trader_id>/businesses/<int:business_id>/delete/', views.AuthorityBusinessDeleteView.as_view(), name='authority-business-delete'),
+    path('authority/traders/<int:trader_id>/businesses/<int:business_id>/set-primary/', views.AuthorityBusinessSetPrimaryView.as_view(), name='authority-business-set-primary'),
     
     # =========================
     # TRADER LOCATION TRACKING

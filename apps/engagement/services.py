@@ -1,13 +1,11 @@
-# apps/engagement/services.py - COMPLETE CORRECTED VERSION
-# UPDATED FOR FIXED LEVY SYSTEM - NO DECLARATION
-# CORRECTED: Removed admin_notes, added proper escalation flow
+# apps/engagement/services.py - COMPLETE WITH BUSINESS SUPPORT
 
 from datetime import datetime, timedelta
 from django.utils import timezone
 from django.db.models import Q, Count, Sum, Avg
 from django.conf import settings
 
-from apps.core.models import TraderProfile, AuthorityProfile, Zone
+from apps.core.models import TraderProfile, AuthorityProfile, Zone, TraderBusiness
 from apps.core.services import NotificationService
 from apps.trading.models import Excuse, Payment
 
@@ -18,22 +16,94 @@ from .models import (
 
 
 # ============================================
-# APPEAL SERVICE - CORRECTED
+# HELPER FUNCTIONS - BUSINESS SUPPORT
+# ============================================
+
+def get_business_compliance_status(business, date):
+    """
+    Check if a business is compliant (paid OR excused) on a specific date.
+    
+    Args:
+        business: TraderBusiness instance
+        date: date object
+    
+    Returns:
+        dict: Compliance status
+    """
+    has_paid = Payment.objects.filter(
+        business=business,
+        payment_for_date=date,
+        status='completed'
+    ).exists()
+    
+    has_excuse = Excuse.objects.filter(
+        business=business,
+        excuse_date=date,
+        status__in=['approved', 'auto_approved']
+    ).exists()
+    
+    return {
+        'is_compliant': has_paid or has_excuse,
+        'has_paid': has_paid,
+        'has_excuse': has_excuse
+    }
+
+
+def get_trader_business_summary(trader):
+    """
+    Get business summary for a trader.
+    
+    Args:
+        trader: TraderProfile instance
+    
+    Returns:
+        dict: Business summary
+    """
+    businesses = trader.get_active_businesses()
+    
+    if not businesses.exists():
+        return {
+            'business_count': 0,
+            'businesses': [],
+            'total_daily_levy': 0
+        }
+    
+    return {
+        'business_count': businesses.count(),
+        'businesses': [
+            {
+                'id': b.id,
+                'name': b.business_name,
+                'business_type': b.get_business_type_display(),
+                'category': b.category,
+                'category_display': b.get_category_display(),
+                'daily_levy': float(b.fixed_daily_levy),
+                'status': b.status,
+                'status_display': b.get_status_display(),
+                'is_primary': b.is_primary
+            }
+            for b in businesses
+        ],
+        'total_daily_levy': sum(float(b.fixed_daily_levy) for b in businesses)
+    }
+
+
+# ============================================
+# APPEAL SERVICE - UPDATED WITH BUSINESS SUPPORT
 # ============================================
 
 class AppealService:
-    """Service for managing appeals - CORRECTED FOR FIXED LEVY SYSTEM"""
+    """Service for managing appeals - UPDATED WITH BUSINESS SUPPORT"""
     
     @staticmethod
-    def submit_appeal(trader_id, appeal_type, written_reason, evidence=None, affected_days=None):
+    def submit_appeal(trader_id, appeal_type, written_reason, evidence=None, affected_days=None, business=None):
         """
         Submit a new appeal/excuse request.
         
         UPDATED:
-        - Uses Excuse model instead of TraderExcuse
-        - No declaration or DailyPaymentRecord
-        - Uses fixed levy logic
-        - Supports multiple affected days
+        - Supports business parameter
+        - Creates business-specific excuses
+        - Checks per-business compliance
         """
         trader = TraderProfile.objects.get(id=trader_id)
         
@@ -57,23 +127,46 @@ class AppealService:
                 if d > today:
                     return None, f"Cannot request excuse for future date: {d}"
             
-            for d in affected_dates:
-                has_paid = Payment.objects.filter(
+            # ============================================
+            # NEW: Check per-business payment status
+            # ============================================
+            if business:
+                for d in affected_dates:
+                    has_paid = Payment.objects.filter(
+                        business=business,
+                        payment_for_date=d,
+                        status='completed'
+                    ).exists()
+                    if has_paid:
+                        return None, f"This business already paid for {d}. Cannot request excuse."
+                
+                existing_excuses = Excuse.objects.filter(
+                    business=business,
+                    excuse_date__in=affected_dates,
+                    status__in=['approved', 'auto_approved']
+                )
+                if existing_excuses.exists():
+                    dates = [e.excuse_date.isoformat() for e in existing_excuses]
+                    return None, f"Already excused for: {', '.join(dates)}"
+            else:
+                # Fallback: check trader-level (backward compatible)
+                for d in affected_dates:
+                    has_paid = Payment.objects.filter(
+                        trader=trader,
+                        payment_for_date=d,
+                        status='completed'
+                    ).exists()
+                    if has_paid:
+                        return None, f"You already paid for {d}. Cannot request excuse."
+                
+                existing_excuses = Excuse.objects.filter(
                     trader=trader,
-                    payment_for_date=d,
-                    status='completed'
-                ).exists()
-                if has_paid:
-                    return None, f"You already paid for {d}. Cannot request excuse."
-            
-            existing_excuses = Excuse.objects.filter(
-                trader=trader,
-                excuse_date__in=affected_dates,
-                status__in=['approved', 'auto_approved']
-            )
-            if existing_excuses.exists():
-                dates = [e.excuse_date.isoformat() for e in existing_excuses]
-                return None, f"Already excused for: {', '.join(dates)}"
+                    excuse_date__in=affected_dates,
+                    status__in=['approved', 'auto_approved']
+                )
+                if existing_excuses.exists():
+                    dates = [e.excuse_date.isoformat() for e in existing_excuses]
+                    return None, f"Already excused for: {', '.join(dates)}"
         
         existing = Appeal.objects.filter(
             trader=trader,
@@ -107,6 +200,15 @@ class AppealService:
             status='pending'
         )
         
+        # NEW: Store business info in metadata
+        if business:
+            appeal.metadata = {
+                'business_id': business.id,
+                'business_name': business.business_name,
+                'business_category': business.category
+            }
+            appeal.save()
+        
         appeal.take_snapshot()
         appeal.add_audit_log(
             action='submitted',
@@ -114,7 +216,9 @@ class AppealService:
             details={
                 'appeal_type': appeal_type,
                 'affected_days': affected_days_str,
-                'reason_length': len(written_reason)
+                'reason_length': len(written_reason),
+                'business_id': business.id if business else None,
+                'business_name': business.business_name if business else None
             }
         )
         
@@ -122,7 +226,8 @@ class AppealService:
         # TRY AUTO-RESOLVE
         # ============================================
         
-        auto_result = AppealService.try_auto_resolve(appeal)
+        # NEW: Pass business to auto-resolve
+        auto_result = AppealService.try_auto_resolve(appeal, business=business)
         
         if auto_result['resolved']:
             appeal.auto_approve(
@@ -151,9 +256,10 @@ class AppealService:
         # SEND NOTIFICATIONS
         # ============================================
         
+        business_info = f" for {business.business_name}" if business else ""
         NotificationService.send_sms(
             trader.user.phone_number,
-            f"DMS: {message} Appeal ID: {appeal.id}",
+            f"DMS: {message} Appeal ID: {appeal.id}{business_info}",
             recipient=trader.user
         )
         appeal.sms_sent = True
@@ -171,6 +277,7 @@ Appeal ID: {appeal.id}
 Type: {appeal.get_appeal_type_display()}
 Status: {appeal.status}
 Affected Days: {', '.join(appeal.affected_days) if appeal.affected_days else 'N/A'}
+Business: {business.business_name if business else 'All Businesses'}
 
 We will review your appeal and notify you.
 
@@ -201,15 +308,13 @@ DMS Team
         return appeal, message
     
     @staticmethod
-    def try_auto_resolve(appeal):
+    def try_auto_resolve(appeal, business=None):
         """
         Try to resolve appeal automatically based on rules.
         
-        UPDATED FOR FIXED LEVY:
-        - No declaration or DailyPaymentRecord
-        - Uses Excuse model
-        - Uses estimated sales for category
-        - Checks payment history
+        UPDATED WITH BUSINESS SUPPORT:
+        - Checks per-business compliance
+        - Creates business-specific excuses
         """
         trader = appeal.trader
         today = timezone.now().date()
@@ -223,21 +328,40 @@ DMS Team
             if not affected_dates:
                 return {'resolved': False, 'reason': 'No affected days specified'}
             
-            # Rule 1: First time excuser
-            total_excuses = Excuse.objects.filter(
-                trader=trader,
-                status__in=['approved', 'auto_approved']
-            ).count()
+            # ============================================
+            # NEW: Check business-specific rules
+            # ============================================
+            if business:
+                # Check if business is already compliant on these days
+                for d in affected_dates:
+                    compliance = get_business_compliance_status(business, d)
+                    if compliance['is_compliant']:
+                        return {'resolved': False, 'reason': f'Business already compliant on {d}'}
+                
+                # Check if business has any previous excuses
+                total_excuses = Excuse.objects.filter(
+                    business=business,
+                    status__in=['approved', 'auto_approved']
+                ).count()
+            else:
+                # Fallback: trader-level (backward compatible)
+                total_excuses = Excuse.objects.filter(
+                    trader=trader,
+                    status__in=['approved', 'auto_approved']
+                ).count()
             
+            # Rule 1: First time excuser
             if total_excuses == 0:
-                excuses = AppealService._create_excuses(appeal, affected_dates, "First time excuser")
+                excuses = AppealService._create_excuses(appeal, affected_dates, "First time excuser", business)
                 appeal.excuse = excuses[0] if excuses else None
                 appeal.override_applied = True
                 appeal.override_type = 'excuse'
                 appeal.override_details = {
                     'excuse_ids': [e.id for e in excuses],
                     'affected_days': [str(d) for d in affected_dates],
-                    'reason': 'First time excuser'
+                    'reason': 'First time excuser',
+                    'business_id': business.id if business else None,
+                    'business_name': business.business_name if business else None
                 }
                 appeal.save()
                 return {
@@ -247,21 +371,30 @@ DMS Team
                 }
             
             # Rule 2: Good history (few excuses in 30 days)
-            recent_excuses = Excuse.objects.filter(
-                trader=trader,
-                status__in=['approved', 'auto_approved'],
-                excuse_date__gte=today - timedelta(days=30)
-            ).count()
+            if business:
+                recent_excuses = Excuse.objects.filter(
+                    business=business,
+                    status__in=['approved', 'auto_approved'],
+                    excuse_date__gte=today - timedelta(days=30)
+                ).count()
+            else:
+                recent_excuses = Excuse.objects.filter(
+                    trader=trader,
+                    status__in=['approved', 'auto_approved'],
+                    excuse_date__gte=today - timedelta(days=30)
+                ).count()
             
             if recent_excuses < 3 and len(appeal.written_reason) > 30:
-                excuses = AppealService._create_excuses(appeal, affected_dates, "Good history and valid reason")
+                excuses = AppealService._create_excuses(appeal, affected_dates, "Good history and valid reason", business)
                 appeal.excuse = excuses[0] if excuses else None
                 appeal.override_applied = True
                 appeal.override_type = 'excuse'
                 appeal.override_details = {
                     'excuse_ids': [e.id for e in excuses],
                     'affected_days': [str(d) for d in affected_dates],
-                    'reason': 'Good history'
+                    'reason': 'Good history',
+                    'business_id': business.id if business else None,
+                    'business_name': business.business_name if business else None
                 }
                 appeal.save()
                 return {
@@ -273,14 +406,16 @@ DMS Team
             # Rule 3: Weekend or holiday
             is_weekend = any(d.weekday() in [5, 6] for d in affected_dates)
             if is_weekend:
-                excuses = AppealService._create_excuses(appeal, affected_dates, "Weekend")
+                excuses = AppealService._create_excuses(appeal, affected_dates, "Weekend", business)
                 appeal.excuse = excuses[0] if excuses else None
                 appeal.override_applied = True
                 appeal.override_type = 'excuse'
                 appeal.override_details = {
                     'excuse_ids': [e.id for e in excuses],
                     'affected_days': [str(d) for d in affected_dates],
-                    'reason': 'Weekend'
+                    'reason': 'Weekend',
+                    'business_id': business.id if business else None,
+                    'business_name': business.business_name if business else None
                 }
                 appeal.save()
                 return {
@@ -294,14 +429,16 @@ DMS Team
             if (appeal.appeal_type in emergency_types and 
                 appeal.evidence and 
                 len(appeal.written_reason) > 50):
-                excuses = AppealService._create_excuses(appeal, affected_dates, "Emergency with evidence")
+                excuses = AppealService._create_excuses(appeal, affected_dates, "Emergency with evidence", business)
                 appeal.excuse = excuses[0] if excuses else None
                 appeal.override_applied = True
                 appeal.override_type = 'excuse'
                 appeal.override_details = {
                     'excuse_ids': [e.id for e in excuses],
                     'affected_days': [str(d) for d in affected_dates],
-                    'reason': 'Emergency'
+                    'reason': 'Emergency',
+                    'business_id': business.id if business else None,
+                    'business_name': business.business_name if business else None
                 }
                 appeal.save()
                 return {
@@ -332,6 +469,11 @@ DMS Team
                 trader.fixed_daily_levy = AuthService.FIXED_LEVY_MAP.get(correct_category, 500)
                 trader.fixed_monthly_levy = trader.fixed_daily_levy * 30
                 trader.save()
+                
+                # Also update all businesses
+                for b in trader.get_active_businesses():
+                    b.category = correct_category
+                    b.update_fixed_levy()
                 
                 appeal.resolution = (
                     f"Category automatically changed from {old_category} to {correct_category} "
@@ -368,6 +510,11 @@ DMS Team
                     if (transaction.get('customer_phone') == trader.user.phone_number and
                         transaction.get('status') == 'completed'):
                         
+                        # Check if business is specified
+                        business_id = None
+                        if business:
+                            business_id = business.id
+                        
                         existing = Payment.objects.filter(
                             trader=trader,
                             transaction_id=transaction.get('transaction_id')
@@ -376,12 +523,15 @@ DMS Team
                         if not existing:
                             payment = Payment.objects.create(
                                 trader=trader,
+                                business_id=business_id,
                                 amount=transaction.get('amount'),
                                 payment_for_date=timezone.now().date(),
                                 reference=transaction.get('reference'),
                                 transaction_id=transaction.get('transaction_id'),
                                 status='completed',
-                                payment_method='levypesa'
+                                payment_method='levypesa',
+                                covered_businesses=[business_id] if business_id else [],
+                                payment_scope='single' if business_id else 'all'
                             )
                             payment.complete()
                             
@@ -394,7 +544,8 @@ DMS Team
                             appeal.override_details = {
                                 'payment_id': payment.id,
                                 'amount': float(payment.amount),
-                                'transaction_id': payment.transaction_id
+                                'transaction_id': payment.transaction_id,
+                                'business_id': business_id
                             }
                             appeal.save()
                             
@@ -449,13 +600,19 @@ DMS Team
             return {'resolved': False, 'reason': f'Manual review required for {appeal.appeal_type}'}
     
     @staticmethod
-    def _create_excuses(appeal, affected_dates, reason):
-        """Helper method to create excuses for affected dates"""
+    def _create_excuses(appeal, affected_dates, reason, business=None):
+        """
+        Helper method to create excuses for affected dates.
+        
+        UPDATED: Supports business parameter.
+        """
         excuses = []
         
         for date in affected_dates:
+            # Check if excuse already exists
             existing = Excuse.objects.filter(
                 trader=appeal.trader,
+                business=business,
                 excuse_date=date
             ).first()
             
@@ -465,6 +622,7 @@ DMS Team
             
             excuse = Excuse.objects.create(
                 trader=appeal.trader,
+                business=business,  # NEW: Link to business
                 excuse_date=date,
                 excuse_type=appeal.appeal_type,
                 reason=appeal.written_reason[:200],
@@ -475,12 +633,21 @@ DMS Team
                 appeal=appeal
             )
             
-            appeal.trader.total_days_excused += 1
-            appeal.trader.current_month_days_excused += 1
-            appeal.trader.save()
+            # Update business statistics if business is specified
+            if business:
+                business.total_days_excused += 1
+                business.current_month_days_excused += 1
+                business.save()
+            else:
+                # Fallback: update trader-level (backward compatible)
+                appeal.trader.total_days_excused += 1
+                appeal.trader.current_month_days_excused += 1
+                appeal.trader.save()
             
+            # Delete pending payments for this business on this date
             Payment.objects.filter(
                 trader=appeal.trader,
+                business=business,
                 payment_for_date=date,
                 status__in=['pending', 'failed']
             ).delete()
@@ -499,16 +666,14 @@ DMS Team
         return excuses
     
     @staticmethod
-    def resolve_appeal(appeal_id, authority_id, resolution, status):
+    def resolve_appeal(appeal_id, authority_id, resolution, status, business=None):
         """
         Resolve an appeal (Authority/Supervisor only).
         
         UPDATED:
-        - ❌ REMOVED: admin_notes parameter
-        - Creates Excuse when approved
-        - Updates trader statistics
-        - Removes from enforcement list
-        - No declaration or DailyPaymentRecord
+        - Supports business parameter
+        - Creates business-specific excuses
+        - Updates business statistics
         """
         appeal = Appeal.objects.get(id=appeal_id)
         authority = AuthorityProfile.objects.get(id=authority_id)
@@ -541,7 +706,8 @@ DMS Team
                     excuses = AppealService._create_excuses(
                         appeal, 
                         affected_dates, 
-                        f"Approved by {authority.full_name}"
+                        f"Approved by {authority.full_name}",
+                        business  # NEW: Pass business
                     )
                     
                     # Update appeal with excuse reference
@@ -552,7 +718,9 @@ DMS Team
                         'excuse_ids': [e.id for e in excuses],
                         'affected_days': [str(d) for d in affected_dates],
                         'approved_by': authority.full_name,
-                        'approved_at': timezone.now().isoformat()
+                        'approved_at': timezone.now().isoformat(),
+                        'business_id': business.id if business else None,
+                        'business_name': business.business_name if business else None
                     }
                     appeal.save()
             
@@ -560,11 +728,7 @@ DMS Team
             # HANDLE CATEGORY CHANGE
             # ============================================
             elif appeal.appeal_type == 'wrong_category':
-                # Category can be updated via override_details
-                # Staff can specify new category in the resolution
-                # Or it can be detected from resolution text
                 import re
-                # Look for category pattern in resolution
                 match = re.search(r'category\s*[:=]\s*([ABC])', resolution, re.IGNORECASE)
                 if match:
                     new_category = match.group(1).upper()
@@ -576,6 +740,11 @@ DMS Team
                         trader.fixed_daily_levy = AuthService.FIXED_LEVY_MAP.get(new_category, 500)
                         trader.fixed_monthly_levy = trader.fixed_daily_levy * 30
                         trader.save()
+                        
+                        # Also update all businesses
+                        for b in trader.get_active_businesses():
+                            b.category = new_category
+                            b.update_fixed_levy()
                         
                         appeal.override_applied = True
                         appeal.override_type = 'category_change'
@@ -591,9 +760,6 @@ DMS Team
             appeal.reject(resolved_by=authority, resolution=resolution)
             message = f"Appeal #{appeal.id} has been REJECTED."
         
-        # ❌ REMOVED: admin_notes handling
-        # No admin_notes field exists anymore
-        
         # ============================================
         # AUDIT LOG
         # ============================================
@@ -602,7 +768,9 @@ DMS Team
             user=authority.user,
             details={
                 'status': status,
-                'resolution': resolution[:200]
+                'resolution': resolution[:200],
+                'business_id': business.id if business else None,
+                'business_name': business.business_name if business else None
             }
         )
         
@@ -610,16 +778,15 @@ DMS Team
         # SEND NOTIFICATIONS
         # ============================================
         
-        full_message = f"{message} Resolution: {resolution[:100]}"
+        business_info = f" for {business.business_name}" if business else ""
+        full_message = f"{message} Resolution: {resolution[:100]}{business_info}"
         
-        # SMS
         NotificationService.send_sms(
             appeal.trader.user.phone_number,
             f"DMS: {full_message}",
             recipient=appeal.trader.user
         )
         
-        # Email
         if appeal.trader.user.email:
             NotificationService.send_email(
                 to_email=appeal.trader.user.email,
@@ -632,6 +799,7 @@ Your appeal has been resolved.
 Appeal ID: {appeal.id}
 Status: {status.upper()}
 Resolution: {resolution}
+Business: {business.business_name if business else 'All Businesses'}
 
 Thank you for your patience.
 
@@ -639,7 +807,6 @@ DMS Team
 """
             )
         
-        # In-App notification
         try:
             from apps.management.models import NotificationLog
             NotificationLog.objects.create(
@@ -663,19 +830,7 @@ DMS Team
         """
         Escalate an appeal to supervisor.
         
-        NEW: Proper escalation flow with:
-        - Reason for escalation
-        - Supervisor identification
-        - Notification to supervisor
-        - Max 2 levels (Staff → Supervisor)
-        
-        Args:
-            appeal_id: ID of the appeal
-            authority_id: ID of the authority escalating
-            reason: Reason for escalation
-        
-        Returns:
-            (appeal, message)
+        UPDATED: Includes business info in escalation.
         """
         appeal = Appeal.objects.get(id=appeal_id)
         authority = AuthorityProfile.objects.get(id=authority_id)
@@ -684,20 +839,16 @@ DMS Team
         # VALIDATION
         # ============================================
         
-        # Check max escalation level (2 levels max)
         if appeal.escalation_level >= 2:
             return None, "Appeal already at maximum escalation level"
         
-        # Check if already escalated
         if appeal.escalation_level >= 1:
             return None, "Appeal already escalated to supervisor"
         
-        # Check if staff has supervisor
         supervisor = authority.get_supervisor() or authority.get_zone_supervisor()
         if not supervisor:
             return None, "No supervisor assigned. Please contact administrator."
         
-        # Validate reason
         if not reason or len(reason.strip()) < 10:
             return None, "Please provide a reason for escalation (minimum 10 characters)"
         
@@ -705,7 +856,6 @@ DMS Team
         # ESCALATE APPEAL
         # ============================================
         
-        # Use the model's escalate method
         appeal.escalate(
             escalated_by=authority,
             reason=reason.strip()
@@ -721,7 +871,9 @@ DMS Team
                 'level': appeal.escalation_level,
                 'reason': reason,
                 'supervisor': supervisor.full_name,
-                'supervisor_id': supervisor.id
+                'supervisor_id': supervisor.id,
+                'business_id': appeal.metadata.get('business_id') if appeal.metadata else None,
+                'business_name': appeal.metadata.get('business_name') if appeal.metadata else None
             }
         )
         
@@ -729,14 +881,14 @@ DMS Team
         # NOTIFY SUPERVISOR
         # ============================================
         
-        # SMS to supervisor
+        business_info = f"Business: {appeal.metadata.get('business_name', 'All')}" if appeal.metadata else "Business: All"
+        
         NotificationService.send_sms(
             supervisor.phone_number,
-            f"DMS: Appeal #{appeal.id} escalated by {authority.full_name}. Reason: {reason[:100]}",
+            f"DMS: Appeal #{appeal.id} escalated by {authority.full_name}. {business_info}. Reason: {reason[:100]}",
             recipient=supervisor.user
         )
         
-        # Email to supervisor
         if supervisor.email:
             NotificationService.send_email(
                 to_email=supervisor.email,
@@ -754,6 +906,7 @@ Type: {appeal.get_appeal_type_display()}
 Trader: {appeal.trader.user.full_name}
 Trader ID: {appeal.trader.trader_id_code}
 Zone: {appeal.trader.assigned_zone}
+Business: {appeal.metadata.get('business_name', 'All') if appeal.metadata else 'All'}
 
 ─────────────────────────────────
 REASON FOR ESCALATION:
@@ -769,7 +922,6 @@ DMS Team
 """
             )
         
-        # In-App notification for supervisor
         try:
             from apps.management.models import NotificationLog
             NotificationLog.objects.create(
@@ -820,10 +972,8 @@ DMS Team
         """
         supervisor = AuthorityProfile.objects.get(id=supervisor_id)
         
-        # Get zones supervised by this supervisor
         supervised_zones = Zone.objects.filter(supervisor=supervisor).values_list('name', flat=True)
         
-        # Get appeals from those zones that are escalated
         appeals = Appeal.objects.filter(
             escalation_level__gte=1,
             status='under_review',
@@ -837,7 +987,7 @@ DMS Team
         """
         Get appeal statistics for dashboard.
         
-        UPDATED: Includes escalation statistics.
+        UPDATED: Includes business-related statistics.
         """
         base_qs = Appeal.objects.all()
         
@@ -852,13 +1002,17 @@ DMS Team
             'rejected': base_qs.filter(status='rejected').count(),
             'resolved': base_qs.filter(status__in=['approved', 'rejected', 'resolved']).count(),
             'auto_resolved': base_qs.filter(auto_resolved=True).count(),
-            'escalated': base_qs.filter(escalation_level__gte=1).count(),  # ✅ NEW
-            'escalated_level_1': base_qs.filter(escalation_level=1).count(),  # ✅ NEW
+            'escalated': base_qs.filter(escalation_level__gte=1).count(),
+            'escalated_level_1': base_qs.filter(escalation_level=1).count(),
             'excuse_requests': base_qs.filter(appeal_type='excuse_request').count(),
             'excuse_approved': base_qs.filter(
                 appeal_type='excuse_request', 
                 status__in=['approved', 'auto_resolved']
             ).count(),
+            # NEW: Business-specific stats
+            'business_specific': base_qs.filter(
+                metadata__has_key='business_id'
+            ).count() if hasattr(base_qs, 'filter') else 0,
             'by_type': {}
         }
         
@@ -886,7 +1040,7 @@ DMS Team
 
 
 # ============================================
-# EXCUSE RULE SERVICE
+# EXCUSE RULE SERVICE - UNCHANGED
 # ============================================
 
 class ExcuseRuleService:
@@ -992,7 +1146,7 @@ class ExcuseRuleService:
 
 
 # ============================================
-# NEWS SERVICE
+# NEWS SERVICE - UNCHANGED
 # ============================================
 
 class NewsService:
@@ -1319,7 +1473,7 @@ DMS Team
 
 
 # ============================================
-# AUTO RESOLVE RULE SERVICE
+# AUTO RESOLVE RULE SERVICE - UNCHANGED
 # ============================================
 
 class AutoResolveRuleService:
@@ -1380,7 +1534,7 @@ class AutoResolveRuleService:
 
 
 # ============================================
-# NOTIFICATION TEMPLATE SERVICE
+# NOTIFICATION TEMPLATE SERVICE - UNCHANGED
 # ============================================
 
 class NotificationTemplateService:
@@ -1439,45 +1593,3 @@ class NotificationTemplateService:
         except KeyError as e:
             print(f"[TemplateService] Missing context key: {e}")
             return template.sms_template, template.email_subject, template.email_template
-
-
-# ============================================
-# SUMMARY OF CHANGES
-# ============================================
-"""
-CHANGES MADE:
-
-1. ❌ REMOVED: admin_notes from resolve_appeal()
-   - No longer accepts admin_notes parameter
-   - No longer saves admin_notes to appeal
-   - No longer includes admin_notes in audit log
-
-2. ✅ UPDATED: resolve_appeal() method
-   - Simplified to only use resolution and status
-   - Category change detection from resolution text
-   - Cleaner notification messages
-
-3. ✅ REWRITTEN: escalate_appeal() method
-   - Now accepts 'reason' parameter (required)
-   - Proper validation (min 10 characters)
-   - Checks max escalation level (2 levels max)
-   - Checks if already escalated
-   - Finds supervisor (direct or zone)
-   - Sends SMS, Email, In-App notifications to supervisor
-   - Full audit trail
-
-4. ✅ ADDED: get_supervisor_appeals() method
-   - Get appeals that need supervisor review
-   - Filters by zone supervisor
-
-5. ✅ UPDATED: get_appeal_statistics()
-   - Added escalated and escalated_level_1 counts
-
-6. ✅ IMPROVED: Category change detection
-   - Now looks for 'category := A' pattern in resolution
-   - No longer relies on admin_notes
-
-7. ✅ CLEANED: Notification messages
-   - Removed admin_notes from email templates
-   - Cleaner, simpler messages
-"""

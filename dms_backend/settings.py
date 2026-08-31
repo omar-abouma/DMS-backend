@@ -33,6 +33,7 @@ ALLOWED_HOSTS = [
     '192.168.1.216',
     '192.168.100.15',
     '10.176.146.212',
+    'https://dms-web-portal.vercel.app/',
 ]
 
 

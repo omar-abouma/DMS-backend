@@ -1,7 +1,5 @@
-# apps/engagement/views.py - COMPLETE CORRECTED VERSION
-# UPDATED FOR FIXED LEVY SYSTEM - NO DECLARATION
-# CORRECTED: Removed admin_notes, added proper escalation flow
-# ADMIN IS NOT INVOLVED IN APPEALS - ONLY AUTHORITY WITH P007 PERMISSION
+# apps/engagement/views.py - COMPLETE WITH BUSINESS SUPPORT
+# apps/engagement/views.py - UPDATED IMPORTS
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -11,7 +9,7 @@ from django.utils import timezone
 from django.db.models import Q, Count, Sum, Avg
 from django.core.paginator import Paginator
 
-from apps.core.models import TraderProfile, AuthorityProfile, Zone
+from apps.core.models import TraderProfile, AuthorityProfile, Zone, TraderBusiness
 from apps.core.permissions import IsAuthority, HasPermission
 from apps.core.services import NotificationService
 
@@ -21,7 +19,8 @@ from .models import (
 )
 from .serializers import (
     AppealSubmitSerializer, AppealListSerializer, AppealDetailSerializer, 
-    AppealResolveSerializer, AppealEscalateSerializer, BulkResolveSerializer,
+    AppealResolveSerializer, AppealEscalateSerializer,  # ✅ ADD THIS
+    BulkResolveSerializer,
     NewsListSerializer, NewsDetailSerializer, NewsCategorySerializer, 
     NewsCreateSerializer, NewsUpdateSerializer,
     AutoResolveRuleSerializer, AutoResolveRuleCreateSerializer, 
@@ -29,6 +28,48 @@ from .serializers import (
 )
 from .services import AppealService, NewsService, ExcuseRuleService
 from .ai.dms_ai_service import DMSTensorFlowAssistant
+
+# ============================================
+# HELPER FUNCTIONS - BUSINESS SUPPORT
+# ============================================
+
+def get_trader_business_summary(trader):
+    """
+    Get business summary for a trader.
+    
+    Args:
+        trader: TraderProfile instance
+    
+    Returns:
+        dict: Business summary
+    """
+    businesses = trader.get_active_businesses()
+    
+    if not businesses.exists():
+        return {
+            'business_count': 0,
+            'businesses': [],
+            'total_daily_levy': 0
+        }
+    
+    return {
+        'business_count': businesses.count(),
+        'businesses': [
+            {
+                'id': b.id,
+                'name': b.business_name,
+                'business_type': b.get_business_type_display(),
+                'category': b.category,
+                'category_display': b.get_category_display(),
+                'daily_levy': float(b.fixed_daily_levy),
+                'status': b.status,
+                'status_display': b.get_status_display(),
+                'is_primary': b.is_primary
+            }
+            for b in businesses
+        ],
+        'total_daily_levy': sum(float(b.fixed_daily_levy) for b in businesses)
+    }
 
 
 # ============================================
@@ -45,7 +86,7 @@ def get_assistant():
 
 
 # ============================================
-# TRADER APPEAL VIEWS
+# TRADER APPEAL VIEWS - UPDATED WITH BUSINESS
 # ============================================
 
 class SubmitAppealView(APIView):
@@ -59,6 +100,7 @@ class SubmitAppealView(APIView):
         "appeal_type": "excuse_request",
         "written_reason": "I was sick and couldn't go to work",
         "evidence": null,
+        "business_id": 1,  # NEW: Required for excuse requests
         "affected_days": ["2026-07-08", "2026-07-09"]
     }
     """
@@ -82,17 +124,47 @@ class SubmitAppealView(APIView):
         data = serializer.validated_data
         trader = request.user.trader_profile
         
+        # ============================================
+        # NEW: Validate business for excuse requests
+        # ============================================
+        business_id = data.get('business_id')
+        business = None
+        
+        if data.get('appeal_type') == 'excuse_request':
+            if not business_id:
+                # If no business_id provided, use primary business
+                primary = trader.get_primary_business()
+                if primary:
+                    business_id = primary.id
+                else:
+                    return Response({
+                        'success': False,
+                        'error': 'No active business found. Please specify a business.'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+            
+            try:
+                business = TraderBusiness.objects.get(id=business_id, trader=trader, status='active')
+            except TraderBusiness.DoesNotExist:
+                return Response({
+                    'success': False,
+                    'error': 'Business not found or not active'
+                }, status=status.HTTP_404_NOT_FOUND)
+        
         # Get affected days for excuse requests
         affected_days = data.get('affected_days')
         if data.get('appeal_type') == 'excuse_request' and not affected_days:
             affected_days = [timezone.now().date().isoformat()]
         
+        # ============================================
+        # NEW: Pass business to service
+        # ============================================
         appeal, message = AppealService.submit_appeal(
             trader_id=trader.id,
             appeal_type=data['appeal_type'],
             written_reason=data['written_reason'],
             evidence=data.get('evidence'),
-            affected_days=affected_days
+            affected_days=affected_days,
+            business=business  # NEW
         )
         
         if not appeal:
@@ -100,6 +172,16 @@ class SubmitAppealView(APIView):
                 'success': False,
                 'error': message
             }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # Get business info for response
+        business_info = None
+        if business:
+            business_info = {
+                'id': business.id,
+                'name': business.business_name,
+                'category': business.category,
+                'daily_levy': float(business.fixed_daily_levy)
+            }
         
         return Response({
             'success': True,
@@ -110,6 +192,7 @@ class SubmitAppealView(APIView):
             'appeal_type': appeal.appeal_type,
             'is_excuse_request': appeal.is_excuse_request(),
             'affected_days': appeal.affected_days,
+            'business': business_info,
             'submitted_at': appeal.submitted_date.isoformat()
         }, status=status.HTTP_201_CREATED)
 
@@ -119,7 +202,7 @@ class AppealListView(APIView):
     Get all appeals for the logged-in trader.
     
     GET /api/v1/appeal/list/
-    Query params: ?status=pending
+    Query params: ?status=pending&business_id=1
     """
     permission_classes = [IsAuthenticated]
     
@@ -132,8 +215,14 @@ class AppealListView(APIView):
         
         trader = request.user.trader_profile
         status_filter = request.query_params.get('status')
+        business_id = request.query_params.get('business_id')
         
         appeals = AppealService.get_appeals_by_trader(trader.id, status_filter)
+        
+        # NEW: Filter by business
+        if business_id:
+            appeals = appeals.filter(trader__businesses__id=business_id)
+        
         serializer = AppealListSerializer(appeals, many=True)
         
         # Statistics
@@ -142,7 +231,8 @@ class AppealListView(APIView):
             'pending': appeals.filter(status='pending').count(),
             'approved': appeals.filter(status='approved').count(),
             'rejected': appeals.filter(status='rejected').count(),
-            'auto_resolved': appeals.filter(auto_resolved=True).count()
+            'auto_resolved': appeals.filter(auto_resolved=True).count(),
+            'excuse_requests': appeals.filter(appeal_type='excuse_request').count()
         }
         
         return Response({
@@ -171,9 +261,19 @@ class AppealDetailView(APIView):
         try:
             appeal = AppealService.get_appeal_detail(request.user.trader_profile.id, appeal_id)
             serializer = AppealDetailSerializer(appeal)
+            
+            # NEW: Add business info to response
+            response_data = serializer.data
+            
+            # Get business info if this is an excuse request
+            if appeal.appeal_type == 'excuse_request' and appeal.affected_days:
+                trader = appeal.trader
+                business_summary = get_trader_business_summary(trader)
+                response_data['business_summary'] = business_summary
+            
             return Response({
                 'success': True,
-                'appeal': serializer.data
+                'appeal': response_data
             }, status=status.HTTP_200_OK)
         except Appeal.DoesNotExist:
             return Response({
@@ -182,12 +282,12 @@ class AppealDetailView(APIView):
             }, status=status.HTTP_404_NOT_FOUND)
 
 
+# ============================================
+# UPLOAD EVIDENCE, CANCEL APPEAL (Same as before)
+# ============================================
+
 class UploadEvidenceView(APIView):
-    """
-    Upload evidence for an appeal.
-    
-    POST /api/v1/appeal/<appeal_id>/evidence/
-    """
+    """Upload evidence for an appeal."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request, appeal_id):
@@ -218,13 +318,12 @@ class UploadEvidenceView(APIView):
                 'error': 'No evidence file provided'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        if evidence.size > 5 * 1024 * 1024:  # 5MB
+        if evidence.size > 5 * 1024 * 1024:
             return Response({
                 'success': False,
                 'error': 'File too large. Maximum 5MB'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Validate file type
         valid_types = ['image/jpeg', 'image/png', 'image/gif', 'application/pdf', 'image/jpg']
         if evidence.content_type not in valid_types:
             return Response({
@@ -253,11 +352,7 @@ class UploadEvidenceView(APIView):
 
 
 class CancelAppealView(APIView):
-    """
-    Cancel a pending appeal.
-    
-    POST /api/v1/appeal/<appeal_id>/cancel/
-    """
+    """Cancel a pending appeal."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request, appeal_id):
@@ -291,7 +386,6 @@ class CancelAppealView(APIView):
         )
         appeal.save()
         
-        # Send notification
         NotificationService.send_sms(
             appeal.trader.user.phone_number,
             f"DMS: Your appeal #{appeal.id} has been cancelled.",
@@ -305,7 +399,7 @@ class CancelAppealView(APIView):
 
 
 # ============================================
-# AUTHORITY APPEAL VIEWS (P007 REQUIRED)
+# AUTHORITY APPEAL VIEWS (P007 REQUIRED) - UPDATED WITH BUSINESS
 # ============================================
 
 class AuthorityAppealListView(APIView):
@@ -319,7 +413,7 @@ class AuthorityAppealListView(APIView):
     - type: excuse_request, wrong_category, etc.
     - priority: low, medium, high, urgent
     - search: trader name, trader ID, phone
-    - escalated_only: true/false (for supervisors)
+    - business_id: filter by business
     - page: 1
     - page_size: 20
     """
@@ -328,30 +422,23 @@ class AuthorityAppealListView(APIView):
     def get(self, request):
         staff = request.user.authority_profile
         
-        # P007 is the appeals management permission
         if not staff.has_permission('P007'):
             return Response({
                 'success': False,
                 'error': 'Permission denied. P007 (Manage Appeals) required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Base queryset
         appeals = Appeal.objects.all().select_related(
-            'trader', 'trader__user', 'excuse', 'escalated_by'
-        )
+            'trader', 'trader__user', 'excuse'
+        ).prefetch_related('trader__businesses')  # NEW: Prefetch businesses
         
-        # ============================================
-        # ZONE FILTERING - CORRECTED
-        # ============================================
+        # Zone filtering
         if staff.has_permission('P018'):
-            # Admin/Full access - sees ALL appeals
             pass
         else:
-            # Check if user is a supervisor
             is_supervisor = staff.is_supervisor() or staff.get_zone_supervisor() is not None
             
             if is_supervisor:
-                # Supervisor - sees appeals from zones they supervise
                 supervised_zones = Zone.objects.filter(
                     supervisor=staff
                 ).values_list('name', flat=True)
@@ -359,19 +446,14 @@ class AuthorityAppealListView(APIView):
                 if supervised_zones:
                     appeals = appeals.filter(trader__assigned_zone__in=supervised_zones)
                 else:
-                    # Fallback: supervisor sees their own zone
                     appeals = appeals.filter(trader__assigned_zone=staff.assigned_zone)
             else:
-                # Staff - ONLY their assigned zone
                 if staff.assigned_zone:
                     appeals = appeals.filter(trader__assigned_zone=staff.assigned_zone)
                 else:
-                    # Staff without zone should see nothing
                     appeals = appeals.none()
         
-        # ============================================
-        # FILTERS
-        # ============================================
+        # Filters
         status_filter = request.query_params.get('status')
         if status_filter:
             appeals = appeals.filter(status=status_filter)
@@ -384,12 +466,11 @@ class AuthorityAppealListView(APIView):
         if priority:
             appeals = appeals.filter(priority=priority)
         
-        # ✅ NEW: Filter for escalated appeals only (supervisor view)
-        escalated_only = request.query_params.get('escalated_only')
-        if escalated_only and escalated_only.lower() == 'true':
-            appeals = appeals.filter(escalation_level__gte=1, status='under_review')
+        # NEW: Filter by business
+        business_id = request.query_params.get('business_id')
+        if business_id:
+            appeals = appeals.filter(trader__businesses__id=business_id)
         
-        # Search
         search = request.query_params.get('search')
         if search:
             appeals = appeals.filter(
@@ -408,9 +489,11 @@ class AuthorityAppealListView(APIView):
         total = appeals.count()
         paginated_appeals = appeals[start:end]
         
-        # Build response data
         data = []
         for appeal in paginated_appeals:
+            # NEW: Get business summary
+            business_summary = get_trader_business_summary(appeal.trader)
+            
             data.append({
                 'id': appeal.id,
                 'appeal_type': appeal.appeal_type,
@@ -425,10 +508,7 @@ class AuthorityAppealListView(APIView):
                 'submitted_date': appeal.submitted_date.isoformat(),
                 'auto_resolved': appeal.auto_resolved,
                 'is_excuse_request': appeal.is_excuse_request(),
-                # ✅ NEW: Escalation info
                 'escalation_level': appeal.escalation_level,
-                'escalated_at': appeal.escalated_at.isoformat() if appeal.escalated_at else None,
-                'escalated_by': appeal.escalated_by.full_name if appeal.escalated_by else None,
                 'trader': {
                     'id': appeal.trader.id,
                     'trader_id': appeal.trader.trader_id_code,
@@ -436,6 +516,10 @@ class AuthorityAppealListView(APIView):
                     'phone_number': appeal.trader.user.phone_number,
                     'category': appeal.trader.category,
                     'assigned_zone': appeal.trader.assigned_zone,
+                    # NEW: Business info
+                    'business_count': business_summary['business_count'],
+                    'businesses': business_summary['businesses'],
+                    'total_daily_levy': business_summary['total_daily_levy']
                 },
                 'excuse': {
                     'id': appeal.excuse.id if appeal.excuse else None,
@@ -453,7 +537,7 @@ class AuthorityAppealListView(APIView):
             'approved': appeals.filter(status='approved').count(),
             'rejected': appeals.filter(status='rejected').count(),
             'auto_resolved': appeals.filter(auto_resolved=True).count(),
-            'escalated': appeals.filter(escalation_level__gte=1).count(),  # ✅ NEW
+            'escalated': appeals.filter(escalation_level__gte=1).count(),
             'excuse_requests': appeals.filter(appeal_type='excuse_request').count(),
             'excuse_approved': appeals.filter(
                 appeal_type='excuse_request',
@@ -496,16 +580,14 @@ class AuthorityAppealDetailView(APIView):
             appeal = Appeal.objects.select_related(
                 'trader', 'trader__user', 
                 'resolved_by', 'resolved_by__user',
-                'excuse', 'escalated_by'
-            ).get(id=appeal_id)
+                'excuse'
+            ).prefetch_related('trader__businesses').get(id=appeal_id)
             
             # Zone check
             if not staff.has_permission('P018'):
-                # Check if staff can view this appeal based on zone
                 is_supervisor = staff.is_supervisor() or staff.get_zone_supervisor() is not None
                 
                 if is_supervisor:
-                    # Supervisor can view appeals from zones they supervise
                     supervised_zones = Zone.objects.filter(
                         supervisor=staff
                     ).values_list('name', flat=True)
@@ -516,14 +598,15 @@ class AuthorityAppealDetailView(APIView):
                             'error': 'You do not have permission to view this appeal'
                         }, status=status.HTTP_403_FORBIDDEN)
                 else:
-                    # Staff can only view their own zone
                     if appeal.trader.assigned_zone != staff.assigned_zone:
                         return Response({
                             'success': False,
                             'error': 'You do not have permission to view this appeal'
                         }, status=status.HTTP_403_FORBIDDEN)
             
-            # Build response
+            # NEW: Get business summary
+            business_summary = get_trader_business_summary(appeal.trader)
+            
             data = {
                 'id': appeal.id,
                 'appeal_type': appeal.appeal_type,
@@ -534,19 +617,13 @@ class AuthorityAppealDetailView(APIView):
                 'status_display': appeal.get_status_display(),
                 'priority': appeal.priority,
                 'priority_display': appeal.get_priority_display(),
-                # ❌ REMOVED: 'admin_notes'
                 'resolution': appeal.resolution,
                 'submitted_date': appeal.submitted_date.isoformat() if appeal.submitted_date else None,
                 'submitted_to_authority_at': appeal.submitted_to_authority_at.isoformat() if appeal.submitted_to_authority_at else None,
                 'resolved_date': appeal.resolved_date.isoformat() if appeal.resolved_date else None,
-                # ✅ NEW: Escalation details
                 'escalation_level': appeal.escalation_level,
                 'escalated_at': appeal.escalated_at.isoformat() if appeal.escalated_at else None,
                 'escalation_reason': appeal.escalation_reason,
-                'escalated_by': {
-                    'id': appeal.escalated_by.id if appeal.escalated_by else None,
-                    'name': appeal.escalated_by.full_name if appeal.escalated_by else None,
-                } if appeal.escalated_by else None,
                 'auto_resolved': appeal.auto_resolved,
                 'auto_resolve_reason': appeal.auto_resolve_reason,
                 'auto_resolve_confidence': appeal.auto_resolve_confidence,
@@ -564,9 +641,11 @@ class AuthorityAppealDetailView(APIView):
                 'trader_history_snapshot': appeal.trader_history_snapshot,
                 'audit_log': appeal.audit_log,
                 'resolution_time_minutes': appeal.resolution_time_minutes,
+                # NEW: Business summary
+                'business_summary': business_summary,
                 'trader': {
                     'id': appeal.trader.id,
-                    'trader_id': appeal.trader.trader_id_code or appeal.trader.trader_id,
+                    'trader_id': appeal.trader.trader_id_code,
                     'full_name': appeal.trader.user.full_name if appeal.trader.user else appeal.trader.full_name,
                     'phone_number': appeal.trader.user.phone_number if appeal.trader.user else appeal.trader.phone_number,
                     'email': appeal.trader.user.email if appeal.trader.user else None,
@@ -611,9 +690,6 @@ class ResolveAppealView(APIView):
         "status": "approved",
         "resolution": "Excuse approved. Trader provided valid medical certificate."
     }
-    
-    ❌ NO admin_notes field
-    ✅ Only resolution and status
     """
     permission_classes = [IsAuthenticated, IsAuthority]
     
@@ -626,7 +702,6 @@ class ResolveAppealView(APIView):
                 'error': 'Permission denied. P007 (Manage Appeals) required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ✅ CORRECTED: Use updated serializer without admin_notes
         serializer = AppealResolveSerializer(data=request.data)
         
         if not serializer.is_valid():
@@ -638,12 +713,26 @@ class ResolveAppealView(APIView):
         try:
             data = serializer.validated_data
             
-            # ✅ CORRECTED: No admin_notes parameter
+            # NEW: Pass business ID if available
+            business_id = request.data.get('business_id')
+            business = None
+            if business_id:
+                try:
+                    appeal_obj = Appeal.objects.get(id=appeal_id)
+                    business = TraderBusiness.objects.get(
+                        id=business_id, 
+                        trader=appeal_obj.trader, 
+                        status='active'
+                    )
+                except (Appeal.DoesNotExist, TraderBusiness.DoesNotExist):
+                    pass
+            
             appeal, message = AppealService.resolve_appeal(
                 appeal_id=appeal_id,
                 authority_id=staff.id,
                 resolution=data['resolution'],
-                status=data['status']
+                status=data['status'],
+                business=business  # NEW: Pass business
             )
             
             if not appeal:
@@ -682,8 +771,6 @@ class EscalateAppealView(APIView):
     {
         "reason": "Unable to verify medical certificate, needs supervisor review"
     }
-    
-    ✅ NEW: Proper escalation with reason
     """
     permission_classes = [IsAuthenticated, IsAuthority]
     
@@ -696,7 +783,6 @@ class EscalateAppealView(APIView):
                 'error': 'Permission denied. P007 (Manage Appeals) required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ✅ NEW: Use EscalateSerializer
         serializer = AppealEscalateSerializer(data=request.data)
         
         if not serializer.is_valid():
@@ -708,7 +794,6 @@ class EscalateAppealView(APIView):
         try:
             data = serializer.validated_data
             
-            # ✅ NEW: Escalate with reason
             appeal, message = AppealService.escalate_appeal(
                 appeal_id=appeal_id,
                 authority_id=staff.id,
@@ -721,7 +806,6 @@ class EscalateAppealView(APIView):
                     'error': message
                 }, status=status.HTTP_400_BAD_REQUEST)
             
-            # Get supervisor info for response
             supervisor = staff.get_supervisor() or staff.get_zone_supervisor()
             
             return Response({
@@ -762,11 +846,9 @@ class AppealStatisticsView(APIView):
                 'error': 'Permission denied. P007 (Manage Appeals) required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # Zone filter
         zone = staff.assigned_zone if not staff.has_permission('P018') else None
         stats = AppealService.get_appeal_statistics(zone=zone)
         
-        # Additional stats for authority dashboard
         today = timezone.now().date()
         week_ago = today - timezone.timedelta(days=7)
         
@@ -806,8 +888,6 @@ class BulkResolveAppealsView(APIView):
         "status": "approved",
         "resolution": "Bulk approved"
     }
-    
-    ❌ NO admin_notes field
     """
     permission_classes = [IsAuthenticated, IsAuthority]
     
@@ -820,7 +900,6 @@ class BulkResolveAppealsView(APIView):
                 'error': 'Permission denied. P007 (Manage Appeals) required.'
             }, status=status.HTTP_403_FORBIDDEN)
         
-        # ✅ CORRECTED: Updated serializer without admin_notes
         serializer = BulkResolveSerializer(data=request.data)
         
         if not serializer.is_valid():
@@ -845,7 +924,6 @@ class BulkResolveAppealsView(APIView):
         
         for appeal_id in appeal_ids:
             try:
-                # ✅ CORRECTED: No admin_notes parameter
                 appeal, message = AppealService.resolve_appeal(
                     appeal_id=appeal_id,
                     authority_id=staff.id,
@@ -883,15 +961,11 @@ class BulkResolveAppealsView(APIView):
 
 
 # ============================================
-# EXCUSE RULE VIEWS (Admin only - System Configuration)
+# EXCUSE RULE VIEWS (Admin only)
 # ============================================
 
 class ExcuseRuleListView(APIView):
-    """
-    Get all excuse rules (Admin only).
-    
-    GET /api/v1/admin/excuse-rules/
-    """
+    """Get all excuse rules (Admin only)."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -912,11 +986,7 @@ class ExcuseRuleListView(APIView):
 
 
 class CreateExcuseRuleView(APIView):
-    """
-    Create an excuse rule (Admin only).
-    
-    POST /api/v1/admin/excuse-rules/create/
-    """
+    """Create an excuse rule (Admin only)."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -953,11 +1023,7 @@ class CreateExcuseRuleView(APIView):
 
 
 class UpdateExcuseRuleView(APIView):
-    """
-    Update an excuse rule (Admin only).
-    
-    PUT /api/v1/admin/excuse-rules/<rule_id>/
-    """
+    """Update an excuse rule (Admin only)."""
     permission_classes = [IsAuthenticated]
     
     def put(self, request, rule_id):
@@ -995,20 +1061,16 @@ class UpdateExcuseRuleView(APIView):
         return Response({
             'success': True,
             'message': 'Excuse rule updated successfully',
-            'rule': ExcuseRuleSerializer(rule).data        }, status=status.HTTP_200_OK)
+            'rule': ExcuseRuleSerializer(rule).data
+        }, status=status.HTTP_200_OK)
 
 
 # ============================================
-# TRADER NEWS VIEWS
+# TRADER NEWS VIEWS (Unchanged)
 # ============================================
 
 class NewsListView(APIView):
-    """
-    Get all published news.
-    
-    GET /api/v1/news/
-    Query params: ?page=1&page_size=10
-    """
+    """Get all published news."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1021,7 +1083,6 @@ class NewsListView(APIView):
         if news is None:
             news = []
         
-        # Pagination
         page = int(request.query_params.get('page', 1))
         page_size = int(request.query_params.get('page_size', 10))
         start = (page - 1) * page_size
@@ -1039,11 +1100,7 @@ class NewsListView(APIView):
 
 
 class NewsDetailView(APIView):
-    """
-    Get news details.
-    
-    GET /api/v1/news/<news_id>/
-    """
+    """Get news details."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request, news_id):
@@ -1071,11 +1128,7 @@ class NewsDetailView(APIView):
 
 
 class NewsCategoriesView(APIView):
-    """
-    Get all news categories.
-    
-    GET /api/v1/news/categories/
-    """
+    """Get all news categories."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1089,11 +1142,7 @@ class NewsCategoriesView(APIView):
 
 
 class MarkNewsReadView(APIView):
-    """
-    Mark news as read.
-    
-    POST /api/v1/news/<news_id>/read/
-    """
+    """Mark news as read."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request, news_id):
@@ -1112,11 +1161,7 @@ class MarkNewsReadView(APIView):
 
 
 class UnreadNewsCountView(APIView):
-    """
-    Get unread news count.
-    
-    GET /api/v1/news/unread/count/
-    """
+    """Get unread news count."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1135,15 +1180,11 @@ class UnreadNewsCountView(APIView):
 
 
 # ============================================
-# AUTHORITY NEWS VIEWS (P014 required)
+# AUTHORITY NEWS VIEWS (P014 required) - Unchanged
 # ============================================
 
 class CreateNewsView(APIView):
-    """
-    Create news (Authority only - P014 required).
-    
-    POST /api/v1/authority/news/create/
-    """
+    """Create news (Authority only - P014 required)."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request):
@@ -1175,11 +1216,7 @@ class CreateNewsView(APIView):
 
 
 class UpdateNewsView(APIView):
-    """
-    Update news (Authority only - P014 required).
-    
-    PUT /api/v1/authority/news/<news_id>/update/
-    """
+    """Update news (Authority only - P014 required)."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def put(self, request, news_id):
@@ -1214,11 +1251,7 @@ class UpdateNewsView(APIView):
 
 
 class PublishNewsView(APIView):
-    """
-    Publish news (Authority only - P014 required).
-    
-    POST /api/v1/authority/news/<news_id>/publish/
-    """
+    """Publish news (Authority only - P014 required)."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def post(self, request, news_id):
@@ -1246,11 +1279,7 @@ class PublishNewsView(APIView):
 
 
 class AuthorityNewsListView(APIView):
-    """
-    Get all news (Authority only - P014 required).
-    
-    GET /api/v1/authority/news/
-    """
+    """Get all news (Authority only - P014 required)."""
     permission_classes = [IsAuthenticated, IsAuthority]
     
     def get(self, request):
@@ -1288,15 +1317,11 @@ class AuthorityNewsListView(APIView):
 
 
 # ============================================
-# AUTO RESOLVE RULES VIEWS (Admin only - System Config)
+# AUTO RESOLVE RULES VIEWS (Admin only)
 # ============================================
 
 class AutoResolveRuleListView(APIView):
-    """
-    Get all auto-resolve rules (Admin only).
-    
-    GET /api/v1/admin/auto-resolve-rules/
-    """
+    """Get all auto-resolve rules (Admin only)."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1316,11 +1341,7 @@ class AutoResolveRuleListView(APIView):
 
 
 class CreateAutoResolveRuleView(APIView):
-    """
-    Create auto-resolve rule (Admin only).
-    
-    POST /api/v1/admin/auto-resolve-rules/create/
-    """
+    """Create auto-resolve rule (Admin only)."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -1356,15 +1377,11 @@ class CreateAutoResolveRuleView(APIView):
 
 
 # ============================================
-# AI ASSISTANT VIEWS
+# AI ASSISTANT VIEWS (Unchanged)
 # ============================================
 
 class AIAssistantChatView(APIView):
-    """
-    AI Assistant Chat Endpoint.
-    
-    POST /api/v1/ai/chat/
-    """
+    """AI Assistant Chat Endpoint."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -1396,11 +1413,7 @@ class AIAssistantChatView(APIView):
 
 
 class AIAssistantHelpView(APIView):
-    """
-    Get AI Assistant Help Topics.
-    
-    GET /api/v1/ai/help/
-    """
+    """Get AI Assistant Help Topics."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1420,11 +1433,7 @@ class AIAssistantHelpView(APIView):
 
 
 class AIAssistantStatusView(APIView):
-    """
-    Get AI Assistant System Status.
-    
-    GET /api/v1/ai/status/
-    """
+    """Get AI Assistant System Status."""
     permission_classes = [IsAuthenticated]
     
     def get(self, request):
@@ -1438,11 +1447,7 @@ class AIAssistantStatusView(APIView):
 
 
 class AIAssistantClearMemoryView(APIView):
-    """
-    Clear AI Chat Memory.
-    
-    POST /api/v1/ai/clear-memory/
-    """
+    """Clear AI Chat Memory."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -1455,11 +1460,7 @@ class AIAssistantClearMemoryView(APIView):
 
 
 class AIFeedbackView(APIView):
-    """
-    Submit feedback for AI response.
-    
-    POST /api/v1/ai/feedback/
-    """
+    """Submit feedback for AI response."""
     permission_classes = [IsAuthenticated]
     
     def post(self, request):
@@ -1468,7 +1469,6 @@ class AIFeedbackView(APIView):
         was_helpful = request.data.get('was_helpful', False)
         correct_response = request.data.get('correct_response', '')
         
-        # Log feedback for analysis
         print(f"[AI Feedback] User: {request.user.id}")
         print(f"  Question: {question[:100]}...")
         print(f"  Helpful: {was_helpful}")
@@ -1479,44 +1479,3 @@ class AIFeedbackView(APIView):
             'success': True,
             'message': 'Thank you for your feedback! The DMS team will use it to improve.'
         }, status=status.HTTP_200_OK)
-
-
-# ============================================
-# SUMMARY OF CHANGES
-# ============================================
-"""
-CHANGES MADE:
-
-1. ❌ REMOVED: admin_notes from ResolveAppealView
-   - No longer accepts admin_notes in request
-   - Removed from resolve_appeal call
-
-2. ❌ REMOVED: admin_notes from BulkResolveAppealsView
-   - No longer accepts admin_notes in request
-
-3. ❌ REMOVED: admin_notes from AuthorityAppealDetailView
-   - Removed from response data
-
-4. ✅ ADDED: AppealEscalateSerializer import
-   - For proper escalation with reason
-
-5. ✅ UPDATED: EscalateAppealView
-   - Now accepts 'reason' field (required)
-   - Returns escalation details including supervisor info
-   - Proper validation
-
-6. ✅ UPDATED: AuthorityAppealListView
-   - Added escalated_only filter for supervisors
-   - Added escalation fields to response
-   - Proper zone-based filtering for supervisors vs staff
-
-7. ✅ UPDATED: AuthorityAppealDetailView
-   - Added escalation_reason and escalated_by fields
-   - Proper zone permission checks for supervisors
-
-8. ✅ UPDATED: BulkResolveAppealsView
-   - Removed admin_notes from resolve_appeal call
-
-9. ✅ UPDATED: Statistics
-   - Added escalated count to statistics
-"""

@@ -1,5 +1,4 @@
-# apps/management/services.py - COMPLETE FIXED VERSION
-# PURE FIXED LEVY SYSTEM - NO DECLARATION
+# apps/management/services.py - COMPLETE WITH BUSINESS SUPPORT
 
 from django.db.models import Count, Sum, Q, Avg, Min, Max
 from django.utils import timezone
@@ -7,6 +6,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
 import json
+from collections import defaultdict  # ✅ ADD THIS LINE
 import requests
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -16,7 +16,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.pdfgen import canvas
 
-from apps.core.models import TraderProfile, User, AuthorityProfile
+from apps.core.models import TraderProfile, User, AuthorityProfile, TraderBusiness
 
 # ✅ FIXED: Declaration imeondolewa - Payment pekee
 from apps.trading.models import Payment
@@ -27,6 +27,160 @@ from .models import (
     SystemSetting, SystemSettingHistory
 )
 from .permissions import PERMISSIONS
+
+
+# ============================================================================
+# HELPER FUNCTIONS - BUSINESS SUPPORT
+# ============================================================================
+
+def get_trader_business_stats(trader):
+    """
+    Get comprehensive business statistics for a trader.
+    
+    Args:
+        trader: TraderProfile instance
+    
+    Returns:
+        dict: Business statistics including per-business breakdown
+    """
+    businesses = trader.get_active_businesses()
+    
+    if not businesses.exists():
+        return {
+            'business_count': 0,
+            'total_daily_levy': 0,
+            'total_monthly_levy': 0,
+            'businesses': [],
+            'total_days_paid': 0,
+            'total_days_excused': 0,
+            'last_payment_date': None
+        }
+    
+    total_daily = 0
+    total_monthly = 0
+    total_paid = 0
+    total_excused = 0
+    last_payment = None
+    
+    business_list = []
+    for business in businesses:
+        total_daily += float(business.fixed_daily_levy)
+        total_monthly += float(business.fixed_monthly_levy)
+        total_paid += business.total_days_paid
+        total_excused += business.total_days_excused
+        
+        if business.last_payment_date and (last_payment is None or business.last_payment_date > last_payment):
+            last_payment = business.last_payment_date
+        
+        business_list.append({
+            'id': business.id,
+            'name': business.business_name,
+            'business_type': business.business_type,
+            'business_type_display': business.get_business_type_display(),
+            'category': business.category,
+            'category_display': business.get_category_display(),
+            'daily_levy': float(business.fixed_daily_levy),
+            'monthly_levy': float(business.fixed_monthly_levy),
+            'status': business.status,
+            'status_display': business.get_status_display(),
+            'days_paid': business.total_days_paid,
+            'days_excused': business.total_days_excused,
+            'last_payment_date': business.last_payment_date,
+            'is_primary': business.is_primary,
+            'location': business.location,
+            'assigned_zone': business.assigned_zone
+        })
+    
+    return {
+        'business_count': len(business_list),
+        'total_daily_levy': total_daily,
+        'total_monthly_levy': total_monthly,
+        'businesses': business_list,
+        'total_days_paid': total_paid,
+        'total_days_excused': total_excused,
+        'last_payment_date': last_payment
+    }
+
+
+def calculate_trader_overdue_businesses(trader, today):
+    """
+    Calculate overdue days and dues for a trader's businesses.
+    
+    Args:
+        trader: TraderProfile instance
+        today: date object for calculation
+    
+    Returns:
+        dict: Overdue calculations
+    """
+    businesses = trader.get_active_businesses()
+    total_overdue = 0
+    total_due = 0
+    total_penalty = 0
+    max_overdue = 0
+    overdue_businesses = []
+    
+    for business in businesses:
+        if business.last_payment_date:
+            overdue_days = (today - business.last_payment_date).days
+        else:
+            overdue_days = 30
+        
+        daily_levy = float(business.fixed_daily_levy)
+        penalty = 0
+        if overdue_days > 3:
+            penalty = (daily_levy * 0.1) * (overdue_days - 3)
+        
+        due = (overdue_days * daily_levy) + penalty
+        
+        total_overdue += overdue_days
+        total_due += due
+        total_penalty += penalty
+        
+        if overdue_days > max_overdue:
+            max_overdue = overdue_days
+        
+        overdue_businesses.append({
+            'id': business.id,
+            'name': business.business_name,
+            'overdue_days': overdue_days,
+            'daily_levy': daily_levy,
+            'penalty': round(penalty, 2),
+            'total_due': round(due, 2)
+        })
+    
+    return {
+        'total_overdue_days': total_overdue,
+        'total_due': round(total_due, 2),
+        'total_penalty': round(total_penalty, 2),
+        'max_overdue_days': max_overdue,
+        'business_count': businesses.count(),
+        'overdue_businesses': overdue_businesses
+    }
+
+
+def get_trader_priority(trader, today):
+    """
+    Get priority level for a trader based on overdue days.
+    
+    Args:
+        trader: TraderProfile instance
+        today: date object
+    
+    Returns:
+        str: priority level (critical, high, medium, low)
+    """
+    overdue_info = calculate_trader_overdue_businesses(trader, today)
+    max_overdue = overdue_info['max_overdue_days']
+    
+    if max_overdue > 30:
+        return 'critical'
+    elif max_overdue > 15:
+        return 'high'
+    elif max_overdue > 7:
+        return 'medium'
+    else:
+        return 'low'
 
 
 # ============================================================================
@@ -101,15 +255,11 @@ class AuditLogService:
 
 
 # ============================================================================
-# ENFORCEMENT LIST SERVICE - COMPLETE UPDATED VERSION
+# ENFORCEMENT LIST SERVICE - UPDATED WITH BUSINESS SUPPORT
 # ============================================================================
 
-from django.utils import timezone
-from datetime import timedelta
-from collections import defaultdict
-
 class EnforcementListService:
-    """Service for managing enforcement lists"""
+    """Service for managing enforcement lists - UPDATED with business support"""
     
     @staticmethod
     def generate_enforcement_list(authority_id, trader_ids, priority='medium', notes='', assigned_to_id=None):
@@ -143,7 +293,7 @@ class EnforcementListService:
         """
         Automatically generate enforcement list for non-compliant traders.
         
-        If authority_id is provided, only generate for that authority's zone.
+        UPDATED: Checks per-business compliance, not just trader-level.
         """
         today = timezone.now().date()
         overdue_cutoff = today - timedelta(days=3)
@@ -155,12 +305,23 @@ class EnforcementListService:
             if authority.assigned_zone:
                 all_traders = all_traders.filter(assigned_zone=authority.assigned_zone)
         
-        paid_traders = Payment.objects.filter(
+        # Get businesses that have been paid in last 3 days
+        paid_business_ids = Payment.objects.filter(
             status='completed',
             payment_for_date__gte=overdue_cutoff
-        ).values_list('trader_id', flat=True).distinct()
+        ).values_list('business_id', flat=True).distinct()
         
-        non_compliant_traders = all_traders.exclude(id__in=paid_traders)
+        # Find traders who have at least one non-compliant business
+        non_compliant_traders = []
+        for trader in all_traders:
+            businesses = trader.get_active_businesses()
+            has_non_compliant = False
+            for business in businesses:
+                if business.id not in paid_business_ids:
+                    has_non_compliant = True
+                    break
+            if has_non_compliant:
+                non_compliant_traders.append(trader)
         
         zone_groups = defaultdict(list)
         for trader in non_compliant_traders:
@@ -172,26 +333,18 @@ class EnforcementListService:
             if not traders:
                 continue
             
-            days_overdue = []
+            # Calculate max overdue across all businesses
+            max_overdue = 0
             for trader in traders:
-                last_payment = Payment.objects.filter(
-                    trader=trader,
-                    status='completed'
-                ).order_by('-payment_for_date').first()
-                
-                if last_payment:
-                    days = (today - last_payment.payment_for_date).days
-                else:
-                    days = 999
-                days_overdue.append(days)
+                overdue_info = calculate_trader_overdue_businesses(trader, today)
+                if overdue_info['max_overdue_days'] > max_overdue:
+                    max_overdue = overdue_info['max_overdue_days']
             
-            max_days = max(days_overdue) if days_overdue else 0
-            
-            if max_days > 30:
+            if max_overdue > 30:
                 priority = 'critical'
-            elif max_days > 15:
+            elif max_overdue > 15:
                 priority = 'high'
-            elif max_days > 7:
+            elif max_overdue > 7:
                 priority = 'medium'
             else:
                 priority = 'low'
@@ -201,7 +354,7 @@ class EnforcementListService:
                 priority=priority,
                 notes=f'Auto-generated for zone {zone}',
                 auto_generated=True,
-                generation_reason=f'{len(traders)} non-compliant traders (max {max_days} days overdue)'
+                generation_reason=f'{len(traders)} traders with non-compliant businesses (max {max_overdue} days overdue)'
             )
             enforcement_list.traders.set(traders)
             created_lists.append(enforcement_list)
@@ -243,40 +396,39 @@ class EnforcementListService:
     
     @staticmethod
     def get_enforcement_list_with_details(list_id):
-        """Get enforcement list with full trader details and calculations"""
+        """
+        Get enforcement list with full trader details and calculations.
+        
+        UPDATED: Uses per-business calculations.
+        """
         enforcement_list = EnforcementList.objects.prefetch_related('traders__user').get(id=list_id)
         
         traders = enforcement_list.traders.select_related('user').all()
+        today = timezone.now().date()
+        
         trader_details = []
         total_overdue = 0
         total_due = 0
         
         for trader in traders:
-            if trader.last_payment_date:
-                overdue_days = (timezone.now().date() - trader.last_payment_date).days
-            else:
-                overdue_days = 30
+            # Get business stats
+            business_stats = get_trader_business_stats(trader)
+            total_daily_levy = business_stats['total_daily_levy']
             
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if overdue_days > 3:
-                penalty = (daily_levy * 0.1) * (overdue_days - 3)
+            # Get overdue info
+            overdue_info = calculate_trader_overdue_businesses(trader, today)
+            overdue_days = overdue_info['max_overdue_days']
+            penalty = overdue_info['total_penalty']
+            total_due_trader = overdue_info['total_due']
             
-            total_due_trader = (overdue_days * daily_levy) + penalty
-            total_overdue += overdue_days
+            total_overdue += overdue_info['total_overdue_days']
             total_due += total_due_trader
             
-            if overdue_days > 30:
-                priority = 'critical'
-            elif overdue_days > 15:
-                priority = 'high'
-            elif overdue_days > 7:
-                priority = 'medium'
-            else:
-                priority = 'low'
+            # Get priority
+            priority = get_trader_priority(trader, today)
             
             # Get payment history (last 30 days)
-            thirty_days_ago = timezone.now().date() - timedelta(days=30)
+            thirty_days_ago = today - timedelta(days=30)
             payments = Payment.objects.filter(
                 trader=trader,
                 status='completed',
@@ -314,17 +466,18 @@ class EnforcementListService:
                 'status': trader.status,
                 'business_type': trader.get_business_type_display(),
                 'physical_setup': trader.get_physical_setup_display(),
-                'fixed_daily_levy': daily_levy,
-                'fixed_monthly_levy': float(trader.fixed_monthly_levy),
+                'total_daily_levy': total_daily_levy,
+                'business_count': business_stats['business_count'],
+                'businesses': business_stats['businesses'],
                 'registration_date': trader.registration_date,
                 'overdue_days': overdue_days,
                 'penalty': round(penalty, 2),
                 'total_due': round(total_due_trader, 2),
                 'priority': priority,
                 'priority_display': dict(EnforcementList.PRIORITY).get(priority, 'Low'),
-                'last_payment_date': trader.last_payment_date,
-                'total_days_paid': trader.total_days_paid,
-                'total_days_excused': trader.total_days_excused,
+                'last_payment_date': business_stats['last_payment_date'],
+                'total_days_paid': business_stats['total_days_paid'],
+                'total_days_excused': business_stats['total_days_excused'],
                 'current_month_days_paid': trader.current_month_days_paid,
                 'current_month_days_excused': trader.current_month_days_excused,
                 'payment_history_dates': [d.strftime('%Y-%m-%d') for d in payment_dates],
@@ -351,13 +504,21 @@ class EnforcementListService:
                     'A': len([t for t in trader_details if t['category'] == 'A']),
                     'B': len([t for t in trader_details if t['category'] == 'B']),
                     'C': len([t for t in trader_details if t['category'] == 'C']),
+                },
+                'business_stats': {
+                    'total_businesses': sum(t['business_count'] for t in trader_details),
+                    'active_businesses': sum(t['business_count'] for t in trader_details)
                 }
             }
         }
     
     @staticmethod
     def get_enforcement_statistics(authority_id=None):
-        """Get enforcement list statistics for dashboard"""
+        """
+        Get enforcement list statistics for dashboard.
+        
+        UPDATED: Uses per-business calculations.
+        """
         today = timezone.now().date()
         this_month_start = today.replace(day=1)
         
@@ -384,24 +545,12 @@ class EnforcementListService:
             'low': {'count': 0, 'traders': []}
         }
         
+        total_businesses = 0
         for trader in all_traders:
-            if trader.last_payment_date:
-                days = (today - trader.last_payment_date).days
-            else:
-                days = 30
-            
-            if days > 30:
-                priority_stats['critical']['count'] += 1
-                priority_stats['critical']['traders'].append(trader.id)
-            elif days > 15:
-                priority_stats['high']['count'] += 1
-                priority_stats['high']['traders'].append(trader.id)
-            elif days > 7:
-                priority_stats['medium']['count'] += 1
-                priority_stats['medium']['traders'].append(trader.id)
-            else:
-                priority_stats['low']['count'] += 1
-                priority_stats['low']['traders'].append(trader.id)
+            priority = get_trader_priority(trader, today)
+            priority_stats[priority]['count'] += 1
+            priority_stats[priority]['traders'].append(trader.id)
+            total_businesses += trader.get_active_businesses().count()
         
         this_month_created = lists.filter(date__gte=this_month_start).count()
         this_month_completed = lists.filter(
@@ -429,6 +578,7 @@ class EnforcementListService:
             'in_progress_lists': in_progress_lists,
             'completed_lists': completed_lists,
             'total_traders': all_traders.count(),
+            'total_businesses': total_businesses,
             'priority_distribution': priority_stats,
             'this_month': {
                 'lists_created': this_month_created,
@@ -454,7 +604,11 @@ class EnforcementListService:
     
     @staticmethod
     def get_non_compliant_traders(authority_id=None):
-        """Get list of non-compliant traders"""
+        """
+        Get list of non-compliant traders.
+        
+        UPDATED: Checks per-business compliance.
+        """
         today = timezone.now().date()
         overdue_cutoff = today - timedelta(days=3)
         
@@ -465,39 +619,40 @@ class EnforcementListService:
             if authority.assigned_zone:
                 all_traders = all_traders.filter(assigned_zone=authority.assigned_zone)
         
-        paid_traders = Payment.objects.filter(
+        # Get businesses that have been paid in last 3 days
+        paid_business_ids = Payment.objects.filter(
             status='completed',
             payment_for_date__gte=overdue_cutoff
-        ).values_list('trader_id', flat=True).distinct()
+        ).values_list('business_id', flat=True).distinct()
         
-        non_compliant = all_traders.exclude(id__in=paid_traders)
+        # Find traders with non-compliant businesses
+        non_compliant = []
+        for trader in all_traders:
+            businesses = trader.get_active_businesses()
+            has_non_compliant = False
+            for business in businesses:
+                if business.id not in paid_business_ids:
+                    has_non_compliant = True
+                    break
+            if has_non_compliant:
+                overdue_info = calculate_trader_overdue_businesses(trader, today)
+                non_compliant.append({
+                    'id': trader.id,
+                    'trader_id': trader.trader_id_code,
+                    'full_name': trader.user.full_name if trader.user else 'Unknown',
+                    'phone_number': trader.user.phone_number if trader.user else '',
+                    'category': trader.category,
+                    'assigned_zone': trader.assigned_zone,
+                    'business_count': trader.get_active_businesses().count(),
+                    'overdue_days': overdue_info['max_overdue_days'],
+                    'penalty': overdue_info['total_penalty'],
+                    'total_due': overdue_info['total_due'],
+                    'last_payment_date': get_trader_business_stats(trader)['last_payment_date'],
+                    'businesses': get_trader_business_stats(trader)['businesses']
+                })
         
-        result = []
-        for trader in non_compliant:
-            if trader.last_payment_date:
-                days = (today - trader.last_payment_date).days
-            else:
-                days = 30
-            
-            daily_levy = float(trader.fixed_daily_levy)
-            penalty = 0
-            if days > 3:
-                penalty = (daily_levy * 0.1) * (days - 3)
-            
-            result.append({
-                'id': trader.id,
-                'trader_id': trader.trader_id_code,
-                'full_name': trader.user.full_name if trader.user else 'Unknown',
-                'phone_number': trader.user.phone_number if trader.user else '',
-                'category': trader.category,
-                'assigned_zone': trader.assigned_zone,
-                'overdue_days': days,
-                'penalty': round(penalty, 2),
-                'total_due': round((days * daily_levy) + penalty, 2),
-                'last_payment_date': trader.last_payment_date
-            })
-        
-        return result
+        return non_compliant
+
 
 # ============================================================================
 # TRADER OVERRIDE SERVICE
@@ -588,33 +743,36 @@ class TraderOverrideService:
 
 
 # ============================================================================
-# AUTHORITY SERVICE
+# AUTHORITY SERVICE - UPDATED WITH BUSINESS SUPPORT
 # ============================================================================
 
 class AuthorityService:
-    """Service for authority dashboard and management"""
+    """Service for authority dashboard and management - UPDATED with business support"""
     
     @staticmethod
     def get_dashboard_stats(authority, zone_filter=None):
         """
         Get dashboard statistics for authority.
         
-        ✅ FIXED: Uses Payment model - no Declaration
+        UPDATED: Includes business-level statistics.
         """
         today = timezone.now().date()
         month_start = today.replace(day=1)
         
         trader_qs = TraderProfile.objects.all()
         payment_qs = Payment.objects.filter(status='completed')
+        business_qs = TraderBusiness.objects.filter(status='active')
         
         if zone_filter:
             trader_qs = trader_qs.filter(assigned_zone=zone_filter)
             payment_qs = payment_qs.filter(trader__assigned_zone=zone_filter)
+            business_qs = business_qs.filter(assigned_zone=zone_filter)
         
         total_traders = trader_qs.count()
         active_traders = trader_qs.filter(status='active').count()
+        total_businesses = business_qs.count()
         
-        # ✅ FIXED: Use payment_for_date instead of payment_date
+        # Today's collections (per business)
         today_collections = payment_qs.filter(
             payment_for_date=today
         ).aggregate(total=Sum('amount'))['total'] or 0
@@ -624,60 +782,109 @@ class AuthorityService:
             payment_for_date__lte=today
         ).aggregate(total=Sum('amount'))['total'] or 0
         
-        # ✅ FIXED: Count non-compliant traders (haven't paid in 3 days)
+        # Non-compliant businesses (haven't paid in 3 days)
         overdue_cutoff = today - timedelta(days=3)
-        paid_traders = payment_qs.filter(
+        paid_business_ids = payment_qs.filter(
             payment_for_date__gte=overdue_cutoff
-        ).values_list('trader_id', flat=True).distinct()
+        ).values_list('business_id', flat=True).distinct()
         
-        non_compliant_count = active_traders - len(paid_traders)
+        non_compliant_businesses = business_qs.exclude(id__in=paid_business_ids)
+        non_compliant_count = non_compliant_businesses.count()
+        
+        # Category distribution
+        category_distribution = business_qs.values('category').annotate(
+            count=Count('id')
+        )
+        
+        # Business type distribution
+        business_type_distribution = business_qs.values('business_type').annotate(
+            count=Count('id')
+        )
         
         from apps.engagement.models import Appeal
-        pending_appeals = Appeal.objects.filter(status='pending').count()
+        pending_appeals = Appeal.objects.filter(status='pending')
+        if zone_filter:
+            pending_appeals = pending_appeals.filter(trader__assigned_zone=zone_filter)
+        pending_appeals_count = pending_appeals.count()
         
         return {
             'total_traders': total_traders,
             'active_traders': active_traders,
+            'total_businesses': total_businesses,
             'today_collections': float(today_collections),
             'monthly_collections': float(monthly_collections),
-            'non_compliant_traders': non_compliant_count,
-            'pending_appeals': pending_appeals
+            'non_compliant_businesses': non_compliant_count,
+            'pending_appeals': pending_appeals_count,
+            'category_distribution': list(category_distribution),
+            'business_type_distribution': list(business_type_distribution)
         }
     
     @staticmethod
-    def get_non_compliant_traders():
+    def get_non_compliant_traders(authority_id=None):
         """
         Get list of non-compliant traders.
         
-        ✅ FIXED: Uses Payment model - no Declaration
+        UPDATED: Checks per-business compliance.
         """
         today = timezone.now().date()
         overdue_cutoff = today - timedelta(days=3)
         
-        # Get all active traders
         all_traders = TraderProfile.objects.filter(status='active')
         
-        # Get traders who have paid in the last 3 days
-        paid_traders = Payment.objects.filter(
+        if authority_id:
+            authority = AuthorityProfile.objects.get(id=authority_id)
+            if authority.assigned_zone:
+                all_traders = all_traders.filter(assigned_zone=authority.assigned_zone)
+        
+        # Get businesses that have been paid in last 3 days
+        paid_business_ids = Payment.objects.filter(
             status='completed',
             payment_for_date__gte=overdue_cutoff
-        ).values_list('trader_id', flat=True).distinct()
+        ).values_list('business_id', flat=True).distinct()
         
-        # Non-compliant traders = active traders who haven't paid
-        non_compliant = all_traders.exclude(id__in=paid_traders)
+        # Find traders with non-compliant businesses
+        non_compliant = []
+        for trader in all_traders:
+            businesses = trader.get_active_businesses()
+            has_non_compliant = False
+            for business in businesses:
+                if business.id not in paid_business_ids:
+                    has_non_compliant = True
+                    break
+            if has_non_compliant:
+                overdue_info = calculate_trader_overdue_businesses(trader, today)
+                non_compliant.append({
+                    'id': trader.id,
+                    'trader_id': trader.trader_id_code,
+                    'full_name': trader.user.full_name if trader.user else 'Unknown',
+                    'phone_number': trader.user.phone_number if trader.user else '',
+                    'category': trader.category,
+                    'assigned_zone': trader.assigned_zone,
+                    'business_count': trader.get_active_businesses().count(),
+                    'overdue_days': overdue_info['max_overdue_days'],
+                    'penalty': overdue_info['total_penalty'],
+                    'total_due': overdue_info['total_due'],
+                    'last_payment_date': get_trader_business_stats(trader)['last_payment_date']
+                })
         
         return non_compliant
     
     @staticmethod
     def generate_enforcement_list(authority):
         """Generate enforcement list for authority"""
-        non_compliant = AuthorityService.get_non_compliant_traders()
+        non_compliant = AuthorityService.get_non_compliant_traders(authority.id)
+        trader_ids = [t['id'] for t in non_compliant]
+        
+        if not trader_ids:
+            return None
         
         enforcement_list = EnforcementList.objects.create(
             authority=authority,
-            status='pending'
+            status='pending',
+            priority='medium',
+            notes=f'Auto-generated with {len(trader_ids)} non-compliant traders'
         )
-        enforcement_list.traders.set(non_compliant)
+        enforcement_list.traders.set(TraderProfile.objects.filter(id__in=trader_ids))
         
         return enforcement_list
     
@@ -717,8 +924,14 @@ class AuthorityService:
         trader = TraderProfile.objects.get(id=trader_id)
         old_category = trader.category
         
+        # Update trader's primary category
         trader.category = new_category
         trader.save()
+        
+        # Also update all businesses' categories
+        for business in trader.get_active_businesses():
+            business.category = new_category
+            business.update_fixed_levy()
         
         TraderOverride.objects.create(
             trader=trader,
@@ -1106,18 +1319,18 @@ class GatewayService:
 
 
 # ============================================================================
-# REPORT SERVICE
+# REPORT SERVICE - UPDATED WITH BUSINESS SUPPORT
 # ============================================================================
 
 class ReportService:
-    """Service for generating reports"""
+    """Service for generating reports - UPDATED with business support"""
     
     @staticmethod
-    def get_revenue_report(start_date, end_date):
+    def get_revenue_report(start_date, end_date, business_id=None, zone=None, category=None):
         """
         Get revenue report for date range.
         
-        ✅ FIXED: Uses Payment model - no Declaration
+        UPDATED: Can filter by business, includes business breakdown.
         """
         payments = Payment.objects.filter(
             status='completed',
@@ -1125,36 +1338,73 @@ class ReportService:
             payment_for_date__lte=end_date
         )
         
+        if business_id:
+            payments = payments.filter(business_id=business_id)
+        
+        if zone:
+            payments = payments.filter(trader__assigned_zone=zone)
+        
+        if category:
+            payments = payments.filter(trader__category=category)
+        
         total_revenue = payments.aggregate(total=Sum('amount'))['total'] or 0
         
+        # Daily breakdown
         daily_revenue = payments.values('payment_for_date').annotate(
             total=Sum('amount')
         ).order_by('payment_for_date')
         
         daily_revenue_list = [{'day': item['payment_for_date'], 'total': item['total']} for item in daily_revenue]
         
+        # Category breakdown
         revenue_by_category = payments.values(
             'trader__category'
         ).annotate(total=Sum('amount'), count=Count('id'))
         
+        # Business breakdown (NEW)
+        revenue_by_business = payments.values(
+            'business__id', 'business__business_name'
+        ).annotate(
+            total=Sum('amount'),
+            count=Count('id')
+        ).order_by('-total')
+        
+        business_breakdown = []
+        for item in revenue_by_business:
+            business_breakdown.append({
+                'business_id': item['business__id'],
+                'business_name': item['business__business_name'],
+                'total': item['total'],
+                'count': item['count']
+            })
+        
         return {
             'start_date': start_date,
             'end_date': end_date,
-            'total_revenue': total_revenue,
+            'total_revenue': float(total_revenue),
             'daily_breakdown': daily_revenue_list,
-            'category_breakdown': list(revenue_by_category)
+            'category_breakdown': list(revenue_by_category),
+            'business_breakdown': business_breakdown,
+            'total_transactions': payments.count(),
+            'unique_businesses': payments.values('business_id').distinct().count()
         }
     
     @staticmethod
-    def get_compliance_report(month, year):
+    def get_compliance_report(month, year, zone=None):
         """
         Get compliance report for a specific month.
         
-        ✅ FIXED: Uses Payment model - no Declaration
+        UPDATED: Counts businesses, not just traders.
         """
         total_traders = TraderProfile.objects.filter(status='active').count()
         
-        # ✅ FIXED: Count traders who paid at least once this month
+        if zone:
+            traders = TraderProfile.objects.filter(assigned_zone=zone, status='active')
+            total_traders = traders.count()
+        else:
+            traders = TraderProfile.objects.filter(status='active')
+        
+        # Count traders who paid at least once this month
         paid_traders = Payment.objects.filter(
             status='completed',
             payment_for_date__year=year,
@@ -1162,7 +1412,23 @@ class ReportService:
         ).values_list('trader_id', flat=True).distinct()
         paid_count = len(paid_traders)
         
-        compliance_rate = (paid_count / total_traders * 100) if total_traders > 0 else 0
+        # Count businesses that paid at least once this month (NEW)
+        paid_businesses = Payment.objects.filter(
+            status='completed',
+            payment_for_date__year=year,
+            payment_for_date__month=month
+        ).values_list('business_id', flat=True).distinct()
+        paid_business_count = len(paid_businesses)
+        
+        # Total businesses
+        business_qs = TraderBusiness.objects.filter(status='active')
+        if zone:
+            business_qs = business_qs.filter(assigned_zone=zone)
+        total_businesses = business_qs.count()
+        
+        # Calculate compliance rates
+        trader_compliance_rate = (paid_count / total_traders * 100) if total_traders > 0 else 0
+        business_compliance_rate = (paid_business_count / total_businesses * 100) if total_businesses > 0 else 0
         
         # Total revenue for the month
         total_revenue = Payment.objects.filter(
@@ -1171,22 +1437,56 @@ class ReportService:
             payment_for_date__month=month
         ).aggregate(total=Sum('amount'))['total'] or 0
         
+        # Payment by day of month (NEW)
+        payment_by_day = Payment.objects.filter(
+            status='completed',
+            payment_for_date__year=year,
+            payment_for_date__month=month
+        ).values('payment_for_date').annotate(
+            total=Sum('amount'),
+            count=Count('id')
+        ).order_by('payment_for_date')
+        
         return {
             'month': month,
             'year': year,
+            'zone': zone,
             'total_traders': total_traders,
-            'paid_count': paid_count,
-            'compliance_rate': round(compliance_rate, 2),
-            'total_revenue': float(total_revenue)
+            'paid_traders': paid_count,
+            'trader_compliance_rate': round(trader_compliance_rate, 2),
+            'total_businesses': total_businesses,
+            'paid_businesses': paid_business_count,
+            'business_compliance_rate': round(business_compliance_rate, 2),
+            'total_revenue': float(total_revenue),
+            'payment_by_day': [
+                {
+                    'date': item['payment_for_date'],
+                    'amount': float(item['total']),
+                    'count': item['count']
+                }
+                for item in payment_by_day
+            ]
         }
     
     @staticmethod
-    def get_trader_report():
-        """Get detailed trader report"""
+    def get_trader_report(zone=None, status=None):
+        """
+        Get detailed trader report with business breakdown.
+        
+        UPDATED: Includes business count and breakdown.
+        """
         traders = TraderProfile.objects.select_related('user').all()
+        
+        if zone:
+            traders = traders.filter(assigned_zone=zone)
+        
+        if status:
+            traders = traders.filter(status=status)
         
         report = []
         for trader in traders:
+            business_stats = get_trader_business_stats(trader)
+            
             total_payments = Payment.objects.filter(
                 trader=trader,
                 status='completed'
@@ -1196,11 +1496,20 @@ class ReportService:
                 'trader_id': trader.trader_id_code,
                 'name': trader.user.full_name,
                 'phone': trader.user.phone_number,
+                'email': trader.user.email,
                 'category': trader.category,
                 'payment_mode': trader.payment_mode,
                 'status': trader.status,
                 'registration_date': trader.registration_date,
-                'total_paid': total_payments
+                'assigned_zone': trader.assigned_zone,
+                'business_count': business_stats['business_count'],
+                'businesses': business_stats['businesses'],
+                'total_daily_levy': business_stats['total_daily_levy'],
+                'total_monthly_levy': business_stats['total_monthly_levy'],
+                'total_paid': float(total_payments),
+                'total_days_paid': business_stats['total_days_paid'],
+                'total_days_excused': business_stats['total_days_excused'],
+                'last_payment_date': business_stats['last_payment_date']
             })
         
         return report

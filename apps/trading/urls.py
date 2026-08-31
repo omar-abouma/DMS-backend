@@ -1,5 +1,5 @@
-# apps/trading/urls.py - COMPLETE CLEAN VERSION
-# PURE FIXED LEVY SYSTEM - NO DECLARATION
+# apps/trading/urls.py - COMPLETE CLEAN VERSION (CORRECTED)
+# EXCUSE ENDPOINTS ARE IN CORE APP, NOT TRADING
 
 from django.urls import path
 from . import views
@@ -40,25 +40,6 @@ urlpatterns = [
     # ============================================
     path('merchant/balance/', views.MerchantBalanceView.as_view(), name='merchant_balance'),
     path('merchant/transactions/', views.MerchantTransactionsView.as_view(), name='merchant_transactions'),
-    
-    # ============================================
-    # EXCUSE ENDPOINTS (NEW)
-    # ============================================
-    # These will be added when excuse views are created
-    # path('excuse/request/', views.RequestExcuseView.as_view(), name='request_excuse'),
-    # path('excuse/list/', views.ExcuseListView.as_view(), name='excuse_list'),
-    # path('excuse/<int:excuse_id>/', views.ExcuseDetailView.as_view(), name='excuse_detail'),
-    # path('excuse/<int:excuse_id>/cancel/', views.CancelExcuseView.as_view(), name='cancel_excuse'),
-    # path('excuse/statistics/', views.ExcuseStatisticsView.as_view(), name='excuse_statistics'),
-    
-    # ============================================
-    # AUTHORITY EXCUSE ENDPOINTS (NEW)
-    # ============================================
-    # path('authority/excuses/', views.AuthorityExcuseListView.as_view(), name='authority_excuse_list'),
-    # path('authority/excuses/<int:excuse_id>/', views.AuthorityExcuseDetailView.as_view(), name='authority_excuse_detail'),
-    # path('authority/excuses/<int:excuse_id>/approve/', views.ApproveExcuseView.as_view(), name='approve_excuse'),
-    # path('authority/excuses/<int:excuse_id>/reject/', views.RejectExcuseView.as_view(), name='reject_excuse'),
-    # path('authority/excuses/statistics/', views.AuthorityExcuseStatisticsView.as_view(), name='authority_excuse_stats'),
     
     # ============================================
     # TRADER NOTIFICATION ENDPOINTS

@@ -9,7 +9,7 @@ import csv
 from datetime import datetime
 from io import BytesIO
 from django.utils import timezone
-from django.db.models import Sum, Count
+from django.db.models import Sum, Count, Q
 
 # ReportLab for PDF
 from reportlab.lib import colors
@@ -78,12 +78,12 @@ class AuthReportService:
         return reports
     
     # ============================================
-    # REVENUE REPORT
+    # REVENUE REPORT - FIXED WITH business_id
     # ============================================
     
     @staticmethod
-    def generate_revenue_report(start_date, end_date, authority, zone=None, category=None):
-        """Generate Revenue Report"""
+    def generate_revenue_report(start_date, end_date, authority, zone=None, category=None, business_id=None):
+        """Generate Revenue Report with optional business_id filter"""
         
         try:
             # Query payments
@@ -99,8 +99,13 @@ class AuthReportService:
             elif authority.assigned_zone and not authority.has_permission('P018'):
                 payments = payments.filter(trader__assigned_zone=authority.assigned_zone)
             
+            # Apply category filter
             if category:
                 payments = payments.filter(trader__category=category)
+            
+            # ✅ NEW: Apply business_id filter
+            if business_id:
+                payments = payments.filter(business_id=business_id)
             
             # Calculate metrics
             total_revenue = payments.aggregate(total=Sum('amount'))['total'] or 0
@@ -131,7 +136,8 @@ class AuthReportService:
                 },
                 'filters': {
                     'zone': zone or authority.assigned_zone,
-                    'category': category
+                    'category': category,
+                    'business_id': business_id  # ✅ NEW: Include in filters
                 },
                 'summary': {
                     'total_revenue': float(total_revenue),
@@ -157,7 +163,8 @@ class AuthReportService:
                 },
                 'filters': {
                     'zone': zone or authority.assigned_zone,
-                    'category': category
+                    'category': category,
+                    'business_id': business_id  # ✅ NEW
                 },
                 'summary': {
                     'total_revenue': 0,
@@ -469,6 +476,8 @@ class AuthReportService:
             metadata_data.append(["Zone:", filters['zone']])
         if filters.get('category'):
             metadata_data.append(["Category:", filters['category']])
+        if filters.get('business_id'):  # ✅ NEW: Show business_id in metadata
+            metadata_data.append(["Business ID:", filters['business_id']])
         
         # Create metadata table - using working example style
         metadata_table = Table(metadata_data, colWidths=[5*cm, 10*cm])
@@ -736,6 +745,8 @@ class AuthReportService:
             metadata.append(['Zone:', filters['zone']])
         if filters.get('category'):
             metadata.append(['Category:', filters['category']])
+        if filters.get('business_id'):  # ✅ NEW
+            metadata.append(['Business ID:', filters['business_id']])
         
         for label, value in metadata:
             ws[f'A{row}'] = label
@@ -819,8 +830,8 @@ class AuthReportService:
         for col in range(1, 7):
             column_letter = get_column_letter(col)
             max_length = 0
-            for row in range(1, ws.max_row + 1):
-                cell_value = ws.cell(row=row, column=col).value
+            for row_idx in range(1, ws.max_row + 1):
+                cell_value = ws.cell(row=row_idx, column=col).value
                 if cell_value:
                     max_length = max(max_length, len(str(cell_value)))
             adjusted_width = min(max_length + 2, 50)
@@ -875,6 +886,8 @@ class AuthReportService:
             writer.writerow(['Zone:', filters['zone']])
         if filters.get('category'):
             writer.writerow(['Category:', filters['category']])
+        if filters.get('business_id'):  # ✅ NEW
+            writer.writerow(['Business ID:', filters['business_id']])
         
         writer.writerow([])
         

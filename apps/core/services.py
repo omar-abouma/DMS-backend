@@ -1,4 +1,4 @@
-# apps/core/services.py - COMPLETE CLEAN VERSION (No Declaration)
+# apps/core/services.py - COMPLETE WITH BUSINESS SUPPORT
 
 import random
 import string
@@ -14,7 +14,7 @@ from .id_card_services import IDCardService
 from .models import (
     User, TraderProfile, AuthorityProfile, OTP,
     LevyCategory, PenaltyConfig, PaymentMode,
-    Zone, ZoneAssignmentLog
+    Zone, ZoneAssignmentLog, TraderBusiness
 )
 
 
@@ -224,8 +224,371 @@ class OTPService:
             return False, "Invalid or expired OTP"
 
 
+# ============================================
+# BUSINESS SERVICE (NEW)
+# ============================================
+
+class BusinessService:
+    """Service for managing trader businesses"""
+    
+    @staticmethod
+    def get_businesses(trader_id, status=None):
+        """Get all businesses for a trader"""
+        businesses = TraderBusiness.objects.filter(trader_id=trader_id)
+        if status:
+            businesses = businesses.filter(status=status)
+        return businesses.order_by('-is_primary', 'business_name')
+    
+    @staticmethod
+    def get_active_businesses(trader_id):
+        """Get all active businesses for a trader"""
+        return TraderBusiness.objects.filter(trader_id=trader_id, status='active')
+    
+    @staticmethod
+    def get_primary_business(trader_id):
+        """Get the primary business for a trader"""
+        return TraderBusiness.objects.filter(
+            trader_id=trader_id,
+            is_primary=True,
+            status='active'
+        ).first()
+    
+    @staticmethod
+    def get_business_by_id(business_id, trader_id=None):
+        """Get a business by ID, optionally filtered by trader"""
+        queryset = TraderBusiness.objects.filter(id=business_id)
+        if trader_id:
+            queryset = queryset.filter(trader_id=trader_id)
+        return queryset.first()
+    
+    @staticmethod
+    def create_business(trader_id, data):
+        """
+        Create a new business for a trader.
+        
+        Args:
+            trader_id (int): ID of the trader
+            data (dict): Business data
+        
+        Returns:
+            TraderBusiness: The created business
+        """
+        trader = TraderProfile.objects.get(id=trader_id)
+        
+        # Check if this is the first business
+        is_first = not trader.get_active_businesses().exists()
+        
+        # Auto-assign category if not provided
+        category = data.get('category')
+        if not category:
+            from .services import AuthService
+            category = AuthService.calculate_category(
+                sales_amount=data.get('estimated_sales', trader.estimated_sales),
+                location=data.get('location', trader.location),
+                business_type=data.get('business_type', trader.business_type),
+                physical_setup=data.get('physical_setup', trader.physical_setup)
+            )
+        
+        business = TraderBusiness.objects.create(
+            trader=trader,
+            business_name=data['business_name'],
+            business_type=data['business_type'],
+            physical_setup=data['physical_setup'],
+            location=data.get('location', trader.location),
+            category=category,
+            estimated_sales=data.get('estimated_sales', trader.estimated_sales),
+            payment_mode=data.get('payment_mode', trader.payment_mode),
+            is_primary=is_first or data.get('is_primary', False),
+            registered_by=data.get('registered_by', trader.registered_by),
+            assigned_zone=data.get('assigned_zone', trader.assigned_zone)
+        )
+        
+        # Update levy
+        business.update_fixed_levy()
+        
+        # If this is the first business, set as primary and update legacy fields
+        if is_first:
+            business.is_primary = True
+            business.save()
+            
+            # Update legacy fields to match
+            trader.business_type = business.business_type
+            trader.physical_setup = business.physical_setup
+            trader.category = business.category
+            trader.fixed_daily_levy = business.fixed_daily_levy
+            trader.fixed_monthly_levy = business.fixed_monthly_levy
+            trader.estimated_sales = business.estimated_sales
+            trader.location = business.location
+            trader.assigned_zone = business.assigned_zone
+            trader.save()
+        
+        # Log the action
+        try:
+            from apps.management.models import AuditLog
+            AuditLog.objects.create(
+                user=trader.user,
+                user_type='trader',
+                action_type='create',
+                description=f'Added new business: {business.business_name}',
+                details={
+                    'business_id': business.id,
+                    'business_type': business.business_type,
+                    'category': business.category
+                },
+                affected_entity='TraderBusiness',
+                affected_id=business.id
+            )
+        except:
+            pass
+        
+        return business
+    
+    @staticmethod
+    def update_business(business_id, trader_id, data):
+        """
+        Update an existing business.
+        
+        Args:
+            business_id (int): ID of the business
+            trader_id (int): ID of the trader (for permission check)
+            data (dict): Updated data
+        
+        Returns:
+            TraderBusiness: The updated business
+        """
+        business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        
+        updatable_fields = [
+            'business_name', 'business_type', 'physical_setup', 'location',
+            'category', 'estimated_sales', 'payment_mode', 'status'
+        ]
+        
+        category_changed = False
+        
+        for field in updatable_fields:
+            if field in data:
+                setattr(business, field, data[field])
+                if field == 'category':
+                    category_changed = True
+        
+        if category_changed:
+            business.update_fixed_levy()
+        
+        business.save()
+        
+        # If this is the only business, update legacy fields
+        trader = business.trader
+        if trader.get_active_businesses().count() == 1 and business.status == 'active':
+            trader.business_type = business.business_type
+            trader.physical_setup = business.physical_setup
+            trader.category = business.category
+            trader.fixed_daily_levy = business.fixed_daily_levy
+            trader.fixed_monthly_levy = business.fixed_monthly_levy
+            trader.estimated_sales = business.estimated_sales
+            trader.location = business.location
+            trader.assigned_zone = business.assigned_zone
+            trader.save()
+        
+        # Log the action
+        try:
+            from apps.management.models import AuditLog
+            AuditLog.objects.create(
+                user=trader.user,
+                user_type='trader',
+                action_type='update',
+                description=f'Updated business: {business.business_name}',
+                details={'business_id': business.id, 'updated_fields': list(data.keys())},
+                affected_entity='TraderBusiness',
+                affected_id=business.id
+            )
+        except:
+            pass
+        
+        return business
+    
+    @staticmethod
+    def delete_business(business_id, trader_id):
+        """
+        Delete (deactivate) a business.
+        
+        Args:
+            business_id (int): ID of the business
+            trader_id (int): ID of the trader
+        
+        Returns:
+            bool: True if deleted, False if it was the last business
+        
+        Raises:
+            ValueError: If trying to delete the last active business
+        """
+        business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        trader = business.trader
+        
+        # Check if this is the last active business
+        active_count = trader.get_active_businesses().count()
+        if active_count <= 1:
+            raise ValueError(
+                "Cannot delete the last active business. "
+                "Trader must have at least one active business."
+            )
+        
+        # Store business name for logging
+        business_name = business.business_name
+        
+        # Deactivate the business
+        business.status = 'inactive'
+        business.save()
+        
+        # If this was the primary business, set another as primary
+        if business.is_primary:
+            next_business = trader.get_active_businesses().first()
+            if next_business:
+                next_business.is_primary = True
+                next_business.save()
+        
+        # If there's only one active business left, update legacy fields
+        if trader.get_active_businesses().count() == 1:
+            remaining = trader.get_active_businesses().first()
+            trader.business_type = remaining.business_type
+            trader.physical_setup = remaining.physical_setup
+            trader.category = remaining.category
+            trader.fixed_daily_levy = remaining.fixed_daily_levy
+            trader.fixed_monthly_levy = remaining.fixed_monthly_levy
+            trader.estimated_sales = remaining.estimated_sales
+            trader.location = remaining.location
+            trader.assigned_zone = remaining.assigned_zone
+            trader.save()
+        
+        # Log the action
+        try:
+            from apps.management.models import AuditLog
+            AuditLog.objects.create(
+                user=trader.user,
+                user_type='trader',
+                action_type='delete',
+                description=f'Removed business: {business_name}',
+                details={'business_id': business.id},
+                affected_entity='TraderBusiness',
+                affected_id=business.id
+            )
+        except:
+            pass
+        
+        return True
+    
+    @staticmethod
+    def set_primary_business(business_id, trader_id):
+        """
+        Set a business as the primary business.
+        
+        Args:
+            business_id (int): ID of the business to set as primary
+            trader_id (int): ID of the trader
+        
+        Returns:
+            TraderBusiness: The updated business
+        """
+        business = TraderBusiness.objects.get(id=business_id, trader_id=trader_id)
+        business.set_as_primary()
+        
+        # Log the action
+        try:
+            from apps.management.models import AuditLog
+            AuditLog.objects.create(
+                user=business.trader.user,
+                user_type='trader',
+                action_type='update',
+                description=f'Set {business.business_name} as primary business',
+                details={'business_id': business.id},
+                affected_entity='TraderBusiness',
+                affected_id=business.id
+            )
+        except:
+            pass
+        
+        return business
+    
+    @staticmethod
+    def get_business_summary(trader_id):
+        """Get a summary of all businesses for a trader"""
+        trader = TraderProfile.objects.get(id=trader_id)
+        return trader.get_business_summary()
+    
+    @staticmethod
+    def get_total_levy(trader_id, business_ids=None):
+        """
+        Get total levy for selected businesses.
+        
+        Args:
+            trader_id (int): ID of the trader
+            business_ids (list): List of business IDs to include
+        
+        Returns:
+            dict: Total daily and monthly levy
+        """
+        if business_ids:
+            businesses = TraderBusiness.objects.filter(
+                id__in=business_ids,
+                trader_id=trader_id,
+                status='active'
+            )
+        else:
+            businesses = TraderBusiness.get_active_businesses(
+                TraderProfile.objects.get(id=trader_id)
+            )
+        
+        total_daily = sum(b.fixed_daily_levy for b in businesses)
+        total_monthly = sum(b.fixed_monthly_levy for b in businesses)
+        
+        return {
+            'total_daily_levy': float(total_daily),
+            'total_monthly_levy': float(total_monthly),
+            'business_count': businesses.count(),
+            'businesses': [
+                {
+                    'id': b.id,
+                    'name': b.business_name,
+                    'category': b.category,
+                    'daily_levy': float(b.fixed_daily_levy),
+                    'monthly_levy': float(b.fixed_monthly_levy)
+                }
+                for b in businesses
+            ]
+        }
+    
+    @staticmethod
+    def validate_business_ownership(trader_id, business_ids):
+        """
+        Validate that all business IDs belong to the trader.
+        
+        Args:
+            trader_id (int): ID of the trader
+            business_ids (list): List of business IDs
+        
+        Returns:
+            tuple: (is_valid, invalid_ids, businesses)
+        """
+        if not business_ids:
+            return True, [], None
+        
+        businesses = TraderBusiness.objects.filter(
+            id__in=business_ids,
+            trader_id=trader_id,
+            status='active'
+        )
+        
+        found_ids = set(businesses.values_list('id', flat=True))
+        invalid_ids = set(business_ids) - found_ids
+        
+        return len(invalid_ids) == 0, list(invalid_ids), businesses
+
+
+# ============================================
+# AUTH SERVICE - UPDATED WITH BUSINESS SUPPORT
+# ============================================
+
 class AuthService:
-    """Authentication Service - With Auto Category Assignment"""
+    """Authentication Service - With Auto Category Assignment and Business Support"""
     
     # ============================================
     # FIXED LEVY MAP
@@ -345,12 +708,12 @@ class AuthService:
                 return trader_id
     
     # ============================================
-    # ✅ FIXED: register_trader - NO DOUBLE HASHING
+    # REGISTER TRADER - WITH BUSINESS CREATION
     # ============================================
     @staticmethod
     def register_trader(data, registration_method='self'):
         """
-        Register a new trader - FIXED: Uses create_user (auto-hashes PIN once)
+        Register a new trader with initial business creation.
         
         Args:
             data: dict with trader data (includes 'pin')
@@ -364,12 +727,10 @@ class AuthService:
         
         print(f"[Auth] Registering trader: {username}, PIN: {pin}")
         
-        # ============================================
-        # ✅ FIXED: Use create_user - auto-hashes ONCE
-        # ============================================
+        # Create user
         user = User.objects.create_user(
             username=username,
-            password=pin,  # ← Django hashes this automatically (ONCE)
+            password=pin,
             phone_number=data['phone_number'],
             email=data.get('email', ''),
             full_name=data['full_name'],
@@ -377,7 +738,6 @@ class AuthService:
             is_active=True
         )
         
-        # ✅ Verify PIN was set correctly (debugging only)
         if not check_password(pin, user.password):
             print(f"[Auth] ⚠️ PIN hash failed for {username}, re-hashing...")
             user.password = make_password(pin)
@@ -393,8 +753,8 @@ class AuthService:
         
         sales = data.get('estimated_sales', 0)
         location = data.get('location', '')
-        business_type = data.get('business_type', '')
-        physical_setup = data.get('physical_setup', '')
+        business_type = data.get('business_type', 'other')
+        physical_setup = data.get('physical_setup', 'makeshift')
         
         category = data.get('category') or AuthService.calculate_category(
             sales, location, business_type, physical_setup
@@ -403,6 +763,7 @@ class AuthService:
         levy = AuthService.get_fixed_levy(category)
         assigned_zone = ZoneService.assign_zone_to_trader(location)
         
+        # Create trader profile
         trader = TraderProfile.objects.create(
             user=user,
             trader_id_code=trader_id,
@@ -418,6 +779,29 @@ class AuthService:
             assigned_zone=assigned_zone
         )
         
+        # ============================================
+        # CREATE INITIAL BUSINESS
+        # ============================================
+        business_name = data.get('business_name') or f"{data['full_name']}'s Business"
+        
+        TraderBusiness.objects.create(
+            trader=trader,
+            business_name=business_name,
+            business_type=business_type,
+            physical_setup=physical_setup,
+            location=location,
+            category=category,
+            fixed_daily_levy=levy['daily'],
+            fixed_monthly_levy=levy['monthly'],
+            payment_mode='daily',
+            is_primary=True,
+            estimated_sales=sales,
+            assigned_zone=assigned_zone,
+            registered_by=None,
+            status='active'
+        )
+        
+        # Zone assignment logging
         if assigned_zone:
             ZoneAssignmentLog.objects.create(
                 trader=trader,
@@ -434,21 +818,24 @@ class AuthService:
             if not ZoneService.is_location_in_any_zone(location):
                 ZoneService.create_zone_review_alert(trader, location, None)
         
+        # Generate ID Card
         try:
             IDCardService.generate_id_card(trader.id)
         except Exception as e:
             print(f"ID Card generation error: {e}")
         
+        # Send welcome notification
         AuthService.send_welcome_notification(trader, pin)
+        
         return trader
     
     # ============================================
-    # ✅ FIXED: register_trader_assisted - NO DOUBLE HASHING
+    # REGISTER TRADER ASSISTED - WITH BUSINESS CREATION
     # ============================================
     @staticmethod
     def register_trader_assisted(data, authority_id):
         """
-        Register a trader with assistance - FIXED: Uses create_user (auto-hashes PIN once)
+        Register a trader with assistance - Creates initial business.
         
         Args:
             data: dict with trader data (includes 'pin')
@@ -462,12 +849,10 @@ class AuthService:
         
         print(f"[Auth] Registering assisted trader: {username}, PIN: {pin}")
         
-        # ============================================
-        # ✅ FIXED: Use create_user - auto-hashes ONCE
-        # ============================================
+        # Create user
         user = User.objects.create_user(
             username=username,
-            password=pin,  # ← Django hashes this automatically (ONCE)
+            password=pin,
             phone_number=data['phone_number'],
             email=data.get('email', ''),
             full_name=data['full_name'],
@@ -475,7 +860,6 @@ class AuthService:
             is_active=True
         )
         
-        # ✅ Verify PIN was set correctly (debugging only)
         if not check_password(pin, user.password):
             print(f"[Auth] ⚠️ PIN hash failed for {username}, re-hashing...")
             user.password = make_password(pin)
@@ -491,8 +875,8 @@ class AuthService:
         
         sales = data.get('estimated_sales', 0)
         location = data.get('location', '')
-        business_type = data.get('business_type', '')
-        physical_setup = data.get('physical_setup', '')
+        business_type = data.get('business_type', 'other')
+        physical_setup = data.get('physical_setup', 'makeshift')
         
         category = data.get('category') or AuthService.calculate_category(
             sales, location, business_type, physical_setup
@@ -509,6 +893,7 @@ class AuthService:
         if not assigned_zone and authority and authority.assigned_zone:
             assigned_zone = authority.assigned_zone
         
+        # Create trader profile
         trader = TraderProfile.objects.create(
             user=user,
             trader_id_code=trader_id,
@@ -525,6 +910,29 @@ class AuthService:
             assigned_zone=assigned_zone
         )
         
+        # ============================================
+        # CREATE INITIAL BUSINESS
+        # ============================================
+        business_name = data.get('business_name') or f"{data['full_name']}'s Business"
+        
+        TraderBusiness.objects.create(
+            trader=trader,
+            business_name=business_name,
+            business_type=business_type,
+            physical_setup=physical_setup,
+            location=location,
+            category=category,
+            fixed_daily_levy=levy['daily'],
+            fixed_monthly_levy=levy['monthly'],
+            payment_mode='daily',
+            is_primary=True,
+            estimated_sales=sales,
+            assigned_zone=assigned_zone,
+            registered_by=authority,
+            status='active'
+        )
+        
+        # Zone assignment logging
         if assigned_zone:
             ZoneAssignmentLog.objects.create(
                 trader=trader,
@@ -541,12 +949,15 @@ class AuthService:
             if not ZoneService.is_location_in_any_zone(location):
                 ZoneService.create_zone_review_alert(trader, location, authority)
         
+        # Generate ID Card
         try:
             IDCardService.generate_id_card(trader.id)
         except Exception as e:
             print(f"ID Card generation error: {e}")
         
+        # Send welcome notification
         AuthService.send_welcome_notification(trader, pin)
+        
         return trader
     
     # ============================================
@@ -561,13 +972,19 @@ class AuthService:
             trader: TraderProfile instance
             pin: The PIN to send (only via SMS/Email - NOT in API response)
         """
-        daily_levy = trader.fixed_daily_levy
-        monthly_levy = trader.fixed_monthly_levy
+        # Get primary business info
+        primary = trader.get_primary_business()
+        business_name = primary.business_name if primary else "your business"
+        daily_levy = trader.get_total_daily_levy()
+        monthly_levy = trader.get_total_monthly_levy()
+        business_count = trader.get_business_count()
         
         message = (
             f"Welcome {trader.user.full_name}! Trader ID: {trader.trader_id_code}. "
-            f"Category: {trader.category}. Daily Levy: {daily_levy:,.0f} TZS. "
-            f"Monthly Levy: {monthly_levy:,.0f} TZS. Your PIN: {pin}"
+            f"Business: {business_name}. Category: {trader.category}. "
+            f"Daily Levy: {daily_levy:,.0f} TZS. "
+            f"Monthly Levy: {monthly_levy:,.0f} TZS. "
+            f"Your PIN: {pin}"
         )
         
         # Send SMS
@@ -611,46 +1028,24 @@ class AuthService:
             print(f"[WELCOME] Notification log error: {e}")
     
     # ============================================
-    # ✅ PIN VERIFICATION - Uses check_password
+    # PIN VERIFICATION
     # ============================================
     @staticmethod
     def verify_pin(user, pin):
-        """
-        Verify user's PIN - Uses Django's check_password
-        
-        Args:
-            user: User instance
-            pin: Plain text PIN to verify
-        
-        Returns:
-            bool: True if PIN matches, False otherwise
-        """
+        """Verify user's PIN using check_password"""
         return check_password(pin, user.password)
     
     # ============================================
-    # ✅ CHANGE PIN - Uses check_password + make_password
+    # CHANGE PIN
     # ============================================
     @staticmethod
     def change_pin(user, old_pin, new_pin):
-        """
-        Change user's PIN - Verifies old PIN, hashes new PIN
-        
-        Args:
-            user: User instance
-            old_pin: Current PIN (plain text)
-            new_pin: New PIN (plain text)
-        
-        Returns:
-            tuple: (success, message)
-        """
-        # Verify old PIN
+        """Change user's PIN"""
         if not check_password(old_pin, user.password):
             return False, "Current PIN is incorrect"
         
-        # Hash and save new PIN
         user.password = make_password(new_pin)
         user.save()
-        
         return True, "PIN changed successfully"
     
     # ============================================
@@ -658,15 +1053,7 @@ class AuthService:
     # ============================================
     @staticmethod
     def get_tokens_for_user(user):
-        """
-        Generate JWT tokens for user
-        
-        Args:
-            user: User instance
-        
-        Returns:
-            dict: Access and refresh tokens
-        """
+        """Generate JWT tokens for user"""
         refresh = RefreshToken.for_user(user)
         refresh['user_id'] = user.id
         refresh['user_type'] = user.user_type
@@ -680,15 +1067,7 @@ class AuthService:
     # ============================================
     @staticmethod
     def get_user_by_identifier(identifier):
-        """
-        Find user by phone number or email
-        
-        Args:
-            identifier: Phone number or email
-        
-        Returns:
-            User: User instance or None
-        """
+        """Find user by phone number or email"""
         try:
             return User.objects.get(phone_number=identifier)
         except User.DoesNotExist:
@@ -701,7 +1080,122 @@ class AuthService:
 
 
 # ============================================
-# ⚠️ CRITICAL: ZoneService is used by AuthService
+# UPDATED TRADER SERVICE - WITH BUSINESS SUPPORT
+# ============================================
+
+class TraderService:
+    """Trader Service - UPDATED with business support"""
+    
+    @staticmethod
+    def get_today_levy(category):
+        return AuthService.FIXED_LEVY_MAP.get(category, 500)
+    
+    @staticmethod
+    def generate_trader_id():
+        return AuthService.generate_trader_id()
+    
+    @staticmethod
+    def get_dashboard_data(trader_id):
+        """Get dashboard data with business summary"""
+        trader = TraderProfile.objects.select_related('user').get(id=trader_id)
+        
+        # Get business summary
+        businesses = trader.get_business_summary()
+        total_daily = trader.get_total_daily_levy()
+        total_monthly = trader.get_total_monthly_levy()
+        business_count = trader.get_business_count()
+        has_multiple = trader.has_multiple_businesses()
+        
+        # Get primary business
+        primary = trader.get_primary_business()
+        primary_name = primary.business_name if primary else "No business"
+        
+        return {
+            'trader': {
+                'id': trader.trader_id_code,
+                'full_name': trader.user.full_name,
+                'phone_number': trader.user.phone_number,
+                'email': trader.user.email,
+                'category': trader.category,
+                'payment_mode': trader.payment_mode,
+                'status': trader.status,
+                'photo_url': trader.user.photo.url if trader.user.photo else None,
+                'assigned_zone': trader.assigned_zone,
+            },
+            'business_summary': {
+                'total_businesses': business_count,
+                'has_multiple_businesses': has_multiple,
+                'primary_business': primary_name,
+                'total_daily_levy': float(total_daily),
+                'total_monthly_levy': float(total_monthly),
+                'businesses': businesses
+            },
+            'today_levy': float(total_daily),
+            'recent_notifications': []
+        }
+    
+    @staticmethod
+    def update_profile(trader_id, data):
+        """Update trader profile - UPDATED with business support"""
+        trader = TraderProfile.objects.get(id=trader_id)
+        
+        # Update trader-level fields
+        updatable_fields = ['estimated_sales', 'location', 'receive_reminders', 'payment_mode']
+        
+        for field in updatable_fields:
+            if field in data:
+                setattr(trader, field, data[field])
+        
+        # If category changes, update all businesses or primary
+        if 'category' in data and data['category'] != trader.category:
+            trader.category = data['category']
+            
+            # Update all active businesses with new category
+            for business in trader.get_active_businesses():
+                business.category = data['category']
+                business.update_fixed_levy()
+            
+            AuthService.assign_fixed_levy(trader)
+        
+        trader.save()
+        
+        # Update photo if provided
+        if 'photo' in data and data['photo']:
+            trader.user.photo = data['photo']
+            trader.user.save()
+        
+        return trader
+    
+    @staticmethod
+    def get_business_dashboard(trader_id, business_id=None):
+        """Get dashboard data for a specific business or all businesses"""
+        trader = TraderProfile.objects.get(id=trader_id)
+        
+        if business_id:
+            try:
+                business = TraderBusiness.objects.get(id=business_id, trader=trader)
+                return {
+                    'business': {
+                        'id': business.id,
+                        'name': business.business_name,
+                        'category': business.category,
+                        'daily_levy': float(business.fixed_daily_levy),
+                        'monthly_levy': float(business.fixed_monthly_levy),
+                        'days_paid_this_month': business.current_month_days_paid,
+                        'days_excused_this_month': business.current_month_days_excused,
+                        'completion_rate': business.get_monthly_completion(),
+                        'has_paid_today': business.has_paid_on_date(timezone.now().date()),
+                        'is_compliant_today': business.is_compliant_on_date(timezone.now().date()),
+                    }
+                }
+            except TraderBusiness.DoesNotExist:
+                return None
+        
+        return trader.get_business_summary()
+
+
+# ============================================
+# ZONE SERVICE - KEPT
 # ============================================
 
 class ZoneService:
@@ -803,71 +1297,10 @@ class ZoneService:
             source='Zone Assignment System'
         )
 
-        
-class TraderService:
-    """Trader Service - UPDATED with fixed levy"""
-    
-    @staticmethod
-    def get_today_levy(category):
-        return AuthService.FIXED_LEVY_MAP.get(category, 500)
-    
-    @staticmethod
-    def generate_trader_id():
-        return AuthService.generate_trader_id()
-    
-    @staticmethod
-    def get_dashboard_data(trader_id):
-        trader = TraderProfile.objects.select_related('user').get(id=trader_id)
-        
-        daily_levy = trader.fixed_daily_levy
-        monthly_levy = trader.fixed_monthly_levy
-        
-        return {
-            'trader': {
-                'id': trader.trader_id_code,
-                'full_name': trader.user.full_name,
-                'phone_number': trader.user.phone_number,
-                'email': trader.user.email,
-                'category': trader.category,
-                'daily_minimum': float(daily_levy),
-                'monthly_minimum': float(monthly_levy),
-                'payment_mode': trader.payment_mode,
-                'status': trader.status,
-                'photo_url': trader.user.photo.url if trader.user.photo else None,
-                'assigned_zone': trader.assigned_zone,
-                'fixed_daily_levy': float(daily_levy),
-                'fixed_monthly_levy': float(monthly_levy)
-            },
-            'today_levy': float(daily_levy),
-            'recent_notifications': []
-        }
-    
-    @staticmethod
-    def update_profile(trader_id, data):
-        trader = TraderProfile.objects.get(id=trader_id)
-        
-        updatable_fields = ['business_type', 'physical_setup', 'estimated_sales', 'location', 'receive_reminders', 'payment_mode']
-        
-        for field in updatable_fields:
-            if field in data:
-                setattr(trader, field, data[field])
-        
-        if 'category' in data and data['category'] != trader.category:
-            trader.category = data['category']
-            AuthService.assign_fixed_levy(trader)
-        
-        trader.save()
-        
-        if 'photo' in data and data['photo']:
-            trader.user.photo = data['photo']
-            trader.user.save()
-        
-        return trader
 
-
-# ============================================================================
-# PERMISSION SERVICE
-# ============================================================================
+# ============================================
+# PERMISSION SERVICE - KEPT
+# ============================================
 
 class PermissionService:
     """Flexible Permission Service"""
@@ -919,28 +1352,19 @@ class PermissionService:
         return categories
 
 
-# ============================================================================
-# LEVY CATEGORY SERVICE - UPDATED (Historical data only)
-# ============================================================================
+# ============================================
+# LEVY CATEGORY SERVICE - KEPT
+# ============================================
 
 class LevyCategoryService:
-    """
-    Service for managing levy categories.
-    
-    NOTE: With fixed levy system, this is only used for:
-    - Historical data and reporting
-    - Legacy traders who had percentage-based levy
-    - Future flexibility if needed
-    """
+    """Service for managing levy categories."""
     
     @staticmethod
     def get_all_categories():
-        """Get all active levy categories (for historical data)"""
         return LevyCategory.objects.filter(is_active=True)
     
     @staticmethod
     def get_category_by_code(code):
-        """Get category by code"""
         try:
             return LevyCategory.objects.get(code=code.upper())
         except LevyCategory.DoesNotExist:
@@ -948,7 +1372,6 @@ class LevyCategoryService:
     
     @staticmethod
     def create_category(data, created_by):
-        """Create a new levy category (for historical data)"""
         category = LevyCategory.objects.create(
             code=data['code'].upper(),
             name=data['name'],
@@ -962,7 +1385,6 @@ class LevyCategoryService:
             created_by=created_by
         )
         
-        # Create penalty config for this category
         PenaltyConfig.objects.create(
             category=category,
             penalty_type='percentage',
@@ -976,7 +1398,6 @@ class LevyCategoryService:
     
     @staticmethod
     def update_category(category, data):
-        """Update a levy category"""
         for key, value in data.items():
             if key != 'code':
                 setattr(category, key, value)
@@ -985,7 +1406,6 @@ class LevyCategoryService:
     
     @staticmethod
     def delete_category(category):
-        """Delete a levy category (if no traders assigned)"""
         if TraderProfile.objects.filter(category=category.code).exists():
             return False, "Cannot delete category with assigned traders"
         category.delete()
@@ -993,29 +1413,20 @@ class LevyCategoryService:
     
     @staticmethod
     def toggle_category_status(category):
-        """Activate/Deactivate a category"""
         category.is_active = not category.is_active
         category.save()
         return category
 
 
-# ============================================================================
-# PENALTY CONFIG SERVICE - KEPT (For fixed levy penalties)
-# ============================================================================
+# ============================================
+# PENALTY CONFIG SERVICE - KEPT
+# ============================================
 
 class PenaltyConfigService:
-    """
-    Service for managing penalty configurations.
-    
-    NOTE: Penalties still apply to fixed levy system for:
-    - Overdue payments
-    - Late declarations
-    - Non-compliance penalties
-    """
+    """Service for managing penalty configurations."""
     
     @staticmethod
     def get_penalty_for_category(category):
-        """Get penalty configuration for a category"""
         try:
             return PenaltyConfig.objects.get(category=category)
         except PenaltyConfig.DoesNotExist:
@@ -1023,7 +1434,6 @@ class PenaltyConfigService:
     
     @staticmethod
     def update_penalty_config(penalty, data, updated_by):
-        """Update penalty configuration"""
         penalty.penalty_type = data['penalty_type']
         penalty.penalty_value = data['penalty_value']
         penalty.min_penalty = data.get('min_penalty', 0)
@@ -1034,7 +1444,6 @@ class PenaltyConfigService:
     
     @staticmethod
     def calculate_penalty(penalty_config, levy_amount):
-        """Calculate penalty amount based on configuration"""
         if penalty_config.penalty_type == 'percentage':
             penalty = levy_amount * (penalty_config.penalty_value / 100)
         else:
@@ -1048,9 +1457,9 @@ class PenaltyConfigService:
         return round(penalty, 2)
 
 
-# ============================================================================
+# ============================================
 # PAYMENT MODE SERVICE - KEPT
-# ============================================================================
+# ============================================
 
 class PaymentModeService:
     """Service for managing payment modes"""
@@ -1106,107 +1515,3 @@ class PaymentModeService:
             return False, "Cannot delete default payment mode"
         mode.delete()
         return True, "Payment mode deleted successfully"
-
-
-# ============================================================================
-# ZONE SERVICE - KEPT
-# ============================================================================
-
-class ZoneService:
-    """
-    Service for zone assignment and management.
-    Auto-assigns zones based on trader location.
-    """
-    
-    @staticmethod
-    def get_default_zone():
-        try:
-            default_zone = Zone.objects.filter(is_default=True, is_active=True).first()
-            if default_zone:
-                return default_zone
-            
-            zone_a = Zone.objects.filter(name__iexact='Zone A', is_active=True).first()
-            if zone_a:
-                return zone_a
-            
-            return Zone.objects.filter(is_active=True).first()
-        except Zone.DoesNotExist:
-            return None
-    
-    @staticmethod
-    def assign_zone_to_trader(location):
-        if not location:
-            return None
-        
-        location_lower = location.lower().strip()
-        zones = Zone.objects.filter(is_active=True)
-        
-        if not zones.exists():
-            return None
-        
-        for zone in zones:
-            if zone.is_location_in_zone(location):
-                return zone.name
-        
-        location_words = [w.strip() for w in location_lower.split() if len(w.strip()) > 2]
-        
-        for zone in zones:
-            for area in zone.covered_areas or []:
-                if not area:
-                    continue
-                area_lower = area.lower().strip()
-                area_words = [w.strip() for w in area_lower.split() if len(w.strip()) > 2]
-                
-                for lw in location_words:
-                    for aw in area_words:
-                        if lw == aw or lw in aw or aw in lw:
-                            return zone.name
-        
-        default_zone = ZoneService.get_default_zone()
-        if default_zone:
-            return default_zone.name
-        
-        return None
-    
-    @staticmethod
-    def get_zone_by_name(zone_name):
-        if not zone_name:
-            return None
-        try:
-            return Zone.objects.get(name=zone_name)
-        except Zone.DoesNotExist:
-            return None
-    
-    @staticmethod
-    def is_location_in_any_zone(location):
-        if not location:
-            return False
-        
-        zones = Zone.objects.filter(is_active=True)
-        for zone in zones:
-            if zone.is_location_in_zone(location):
-                return True
-        return False
-    
-    @staticmethod
-    def create_zone_review_alert(trader, location, assigned_by=None):
-        try:
-            from apps.management.models import SystemAlert
-        except ImportError:
-            print(f"[ZONE ALERT] Trader {trader.trader_id_code} assigned to default zone for location: {location}")
-            return
-        
-        alert_title = f"Trader zone needs review - {trader.trader_id_code}"
-        alert_message = (
-            f"Trader {trader.user.full_name} ({trader.trader_id_code}) registered "
-            f"with location '{location}' which does not match any existing zone. "
-            f"Assigned to Default Zone. Please review and correct if necessary."
-        )
-        
-        SystemAlert.objects.create(
-            title=alert_title,
-            message=alert_message,
-            alert_level='warning',
-            status='active',
-            source='Zone Assignment System'
-        )

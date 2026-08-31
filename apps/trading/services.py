@@ -1,5 +1,4 @@
-# apps/trading/services.py - COMPLETE CLEAN VERSION
-# PURE FIXED LEVY SYSTEM - NO DECLARATION
+# apps/trading/services.py - COMPLETE FIXED VERSION
 
 import os
 import requests
@@ -22,7 +21,6 @@ from reportlab.lib.pagesizes import A5
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
 from reportlab.lib.colors import HexColor
-from xhtml2pdf import pisa
 
 try:
     import pdfkit
@@ -31,7 +29,7 @@ except ImportError:
     PDFKIT_AVAILABLE = False
     print("[PDF] pdfkit not installed")
 
-from apps.core.models import TraderProfile, PaymentMode, LevyCategory, AuthorityProfile
+from apps.core.models import TraderProfile, PaymentMode, LevyCategory, AuthorityProfile, TraderBusiness
 from apps.core.services import NotificationService
 from apps.management.models import NotificationLog
 from .models import (
@@ -55,12 +53,54 @@ def convert_decimal_for_json(obj):
     return obj
 
 
+def get_business_breakdown_for_receipt(payment):
+    """
+    Helper to get business breakdown for receipt.
+    
+    ✅ FIXED: Returns BOTH 'daily_levy' and 'amount' for compatibility
+    """
+    if not payment:
+        return []
+    
+    businesses = []
+    business_ids = set()
+    
+    if payment.covered_businesses:
+        businesses_from_covered = TraderBusiness.objects.filter(
+            id__in=payment.covered_businesses
+        )
+        for b in businesses_from_covered:
+            if b.id not in business_ids:
+                business_ids.add(b.id)
+                businesses.append(b)
+    
+    if payment.business and payment.business.id not in business_ids:
+        business_ids.add(payment.business.id)
+        businesses.append(payment.business)
+    
+    if not businesses and payment.payment_scope == 'single' and payment.business:
+        businesses = [payment.business]
+    
+    return [
+        {
+            'id': b.id,
+            'name': b.business_name,
+            'business_type': b.get_business_type_display(),
+            'category': b.category,
+            'category_display': b.get_category_display(),
+            'daily_levy': float(b.fixed_daily_levy),
+            'amount': float(b.fixed_daily_levy),
+        }
+        for b in businesses
+    ]
+
+
 # ============================================================================
 # EMAIL SERVICE
 # ============================================================================
 
 class EmailService:
-    """Email Service for sending payment confirmations with proper formatting"""
+    """Email Service for sending payment confirmations"""
     
     @staticmethod
     def send_payment_confirmation(payment, receipt):
@@ -75,7 +115,17 @@ class EmailService:
             else:
                 formatted_date = timezone.now().strftime('%Y-%m-%dT%H:%M:%S.%f+00:00')
             
-            formatted_amount = f"{int(payment.amount):,}".replace(',', ',')
+            formatted_amount = f"{int(payment.amount):,}"
+            
+            business_breakdown = get_business_breakdown_for_receipt(payment)
+            business_details = ""
+            if business_breakdown:
+                business_details = "\nBUSINESS BREAKDOWN:\n"
+                business_details += "─────────────────────────────────\n"
+                for b in business_breakdown:
+                    levy = b.get('daily_levy', b.get('amount', 0))
+                    business_details += f"{b['name']} (Cat {b['category']}): {levy:,.0f} TZS\n"
+                business_details += "─────────────────────────────────\n"
             
             subject = "DIGITAL MICRO-LEVY SYSTEM (DMS) - PAYMENT CONFIRMATION"
             
@@ -92,6 +142,8 @@ PAYMENT DETAILS:
 ─────────────────────────────────
 Receipt Number: {receipt.receipt_number}
 Amount: {formatted_amount} TZS
+{business_details}
+Payment Scope: {payment.get_payment_scope_display()}
 Transaction Reference: {payment.transaction_id or 'N/A'}
 Date: {formatted_date}
 ─────────────────────────────────
@@ -103,6 +155,28 @@ Thank you for using DMS!
 Best regards,
 DMS Team
 """
+            
+            business_html = ""
+            if business_breakdown:
+                business_html = """
+                <div class="section">
+                    <div class="section-title">BUSINESS BREAKDOWN:</div>
+                    <div class="divider"></div>
+                    <div class="details-box">
+                """
+                for b in business_breakdown:
+                    levy = b.get('daily_levy', b.get('amount', 0))
+                    business_html += f"""
+                        <div class="detail-row">
+                            <span class="detail-label">{b['name']}:</span>
+                            <span class="detail-value">{levy:,.0f} TZS (Cat {b['category']})</span>
+                        </div>
+                    """
+                business_html += """
+                    </div>
+                    <div class="divider"></div>
+                </div>
+                """
             
             html_message = f"""
 <!DOCTYPE html>
@@ -238,6 +312,10 @@ DMS Team
                         <span class="detail-value">{formatted_amount} TZS</span>
                     </div>
                     <div class="detail-row">
+                        <span class="detail-label">Payment Scope:</span>
+                        <span class="detail-value">{payment.get_payment_scope_display()}</span>
+                    </div>
+                    <div class="detail-row">
                         <span class="detail-label">Transaction Reference:</span>
                         <span class="detail-value">{payment.transaction_id or 'N/A'}</span>
                     </div>
@@ -248,6 +326,8 @@ DMS Team
                 </div>
                 <div class="divider"></div>
             </div>
+            
+            {business_html}
             
             <div class="thankyou">
                 Thank you for using DMS!
@@ -279,9 +359,9 @@ DMS Team
             return False
 
 
-# ============================================
+# ============================================================================
 # LEVYPESA SERVICE
-# ============================================
+# ============================================================================
 
 class LevypesaService:
     """Levypesa Payment Gateway Service"""
@@ -513,12 +593,12 @@ class LevypesaService:
             return {'success': False, 'error': str(e)}
 
 
-# ============================================
-# RECEIPT SERVICE
-# ============================================
+# ============================================================================
+# RECEIPT SERVICE - COMPLETE FIXED
+# ============================================================================
 
 class ReceiptService:
-    """Complete Receipt Service - Generates receipt for both Trader App and Web Portal"""
+    """Complete Receipt Service - Generates receipt with business breakdown"""
     
     PRIMARY_COLOR = '#1A5F7A'
     SECONDARY_COLOR = '#E8B30F'
@@ -574,6 +654,14 @@ class ReceiptService:
         trader_name = cls._get_trader_name(user)
         qr_base64 = cls._generate_qr_base64(receipt.receipt_number)
         generated_at = receipt.generated_at or timezone.now()
+        
+        business_breakdown = []
+        if receipt.payment:
+            business_breakdown = get_business_breakdown_for_receipt(receipt.payment)
+            for b in business_breakdown:
+                if 'amount' not in b:
+                    b['amount'] = b.get('daily_levy', 0)
+        
         return {
             'receipt': receipt,
             'receipt_number': receipt.receipt_number,
@@ -595,221 +683,58 @@ class ReceiptService:
             'trader_email': user.email or '',
             'qr_code_base64': qr_base64,
             'current_year': timezone.now().year,
+            'payment_scope': receipt.payment.payment_scope if receipt.payment else 'single',
+            'payment_scope_display': receipt.payment.get_payment_scope_display() if receipt.payment else 'Single Business',
+            'business_breakdown': business_breakdown,
+            'business_count': len(business_breakdown),
         }
     
     @classmethod
     def _get_embedded_html_template(cls):
-        return """
-<!DOCTYPE html>
+        return """<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
     <title>DMS Payment Receipt</title>
     <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-        
-        body {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            background: #F5F7FA;
-            padding: 20px;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-        }
-        
-        .receipt {
-            max-width: 500px;
-            width: 100%;
-            background: white;
-            border-radius: 20px;
-            overflow: hidden;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.1);
-            position: relative;
-        }
-        
-        .watermark {
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%) rotate(-45deg);
-            opacity: 0.08;
-            font-size: 48px;
-            font-weight: bold;
-            white-space: nowrap;
-            color: #1A5F7A;
-            pointer-events: none;
-            z-index: 0;
-        }
-        
-        .receipt-content {
-            padding: 24px;
-            position: relative;
-            z-index: 1;
-        }
-        
-        .header {
-            text-align: center;
-            margin-bottom: 20px;
-        }
-        
-        .logo {
-            width: 60px;
-            height: 60px;
-            background: #1A5F7A;
-            border-radius: 12px;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            margin-bottom: 12px;
-        }
-        
-        .logo span {
-            color: white;
-            font-size: 24px;
-            font-weight: bold;
-        }
-        
-        .system-title {
-            font-size: 14px;
-            font-weight: bold;
-            color: #1A5F7A;
-            letter-spacing: 2px;
-            margin-bottom: 8px;
-        }
-        
-        .receipt-badge {
-            font-size: 12px;
-            font-weight: bold;
-            color: #1A5F7A;
-            margin-bottom: 16px;
-        }
-        
-        .receipt-number-row {
-            margin-bottom: 12px;
-        }
-        
-        .receipt-number-label {
-            font-size: 10px;
-            color: #666;
-            display: block;
-        }
-        
-        .receipt-number-value {
-            font-size: 14px;
-            font-weight: bold;
-            color: #1A5F7A;
-            letter-spacing: 1px;
-        }
-        
-        .lines-container {
-            margin: 8px 0 20px 0;
-        }
-        
-        .primary-line {
-            border-top: 2px solid #1A5F7A;
-            margin-bottom: 4px;
-        }
-        
-        .secondary-line {
-            border-top: 1px solid #E8B30F;
-        }
-        
-        .payment-details {
-            margin: 0 0 20px 0;
-        }
-        
-        .detail-row {
-            display: flex;
-            align-items: baseline;
-            margin-bottom: 12px;
-            font-size: 13px;
-            line-height: 1.5;
-        }
-        
-        .detail-label {
-            color: #212121;
-            font-weight: 600;
-            width: 120px;
-            flex-shrink: 0;
-            text-transform: uppercase;
-        }
-        
-        .detail-value {
-            color: #212121;
-            font-weight: 400;
-            flex: 1;
-            word-break: break-word;
-            padding-left: 8px;
-        }
-        
-        .qr-section {
-            text-align: center;
-            margin: 20px 0;
-        }
-        
-        .qr-box {
-            display: inline-block;
-            padding: 10px;
-            background: white;
-            border-radius: 12px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-        }
-        
-        .qr-box img {
-            width: 100px;
-            height: 100px;
-        }
-        
-        .qr-text {
-            font-size: 9px;
-            color: #999;
-            margin-top: 8px;
-        }
-        
-        .footer {
-            text-align: center;
-            margin-top: 0;
-            padding-top: 0;
-        }
-        
-        .thank-you {
-            font-size: 12px;
-            font-weight: bold;
-            color: #1A5F7A;
-            margin-bottom: 6px;
-        }
-        
-        .digital-note {
-            font-size: 9px;
-            color: #666;
-            margin-bottom: 4px;
-        }
-        
-        .issue-date {
-            font-size: 8px;
-            color: #999;
-            margin-top: 6px;
-        }
-        
-        @media print {
-            body {
-                background: white;
-                padding: 0;
-            }
-            .receipt {
-                box-shadow: none;
-                border-radius: 0;
-            }
-            .watermark {
-                opacity: 0.15;
-            }
-        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; background: #F5F7FA; padding: 20px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+        .receipt { max-width: 500px; width: 100%; background: white; border-radius: 20px; overflow: hidden; box-shadow: 0 10px 40px rgba(0,0,0,0.1); position: relative; }
+        .watermark { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) rotate(-45deg); opacity: 0.08; font-size: 48px; font-weight: bold; white-space: nowrap; color: #1A5F7A; pointer-events: none; z-index: 0; }
+        .receipt-content { padding: 24px; position: relative; z-index: 1; }
+        .header { text-align: center; margin-bottom: 20px; }
+        .logo { width: 60px; height: 60px; background: #1A5F7A; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 12px; }
+        .logo span { color: white; font-size: 24px; font-weight: bold; }
+        .system-title { font-size: 14px; font-weight: bold; color: #1A5F7A; letter-spacing: 2px; margin-bottom: 8px; }
+        .receipt-badge { font-size: 12px; font-weight: bold; color: #1A5F7A; margin-bottom: 16px; }
+        .receipt-number-row { margin-bottom: 12px; }
+        .receipt-number-label { font-size: 10px; color: #666; display: block; }
+        .receipt-number-value { font-size: 14px; font-weight: bold; color: #1A5F7A; letter-spacing: 1px; }
+        .lines-container { margin: 8px 0 20px 0; }
+        .primary-line { border-top: 2px solid #1A5F7A; margin-bottom: 4px; }
+        .secondary-line { border-top: 1px solid #E8B30F; }
+        .payment-details { margin: 0 0 20px 0; }
+        .detail-row { display: flex; align-items: baseline; margin-bottom: 12px; font-size: 13px; line-height: 1.5; }
+        .detail-label { color: #212121; font-weight: 600; width: 120px; flex-shrink: 0; text-transform: uppercase; }
+        .detail-value { color: #212121; font-weight: 400; flex: 1; word-break: break-word; padding-left: 8px; }
+        .business-breakdown { margin: 12px 0 20px 0; background: #F8F9FA; border-radius: 8px; padding: 12px 16px; }
+        .business-breakdown-title { font-size: 10px; font-weight: bold; color: #1A5F7A; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
+        .business-item { display: flex; justify-content: space-between; padding: 4px 0; font-size: 12px; border-bottom: 1px solid #f0f0f0; }
+        .business-item:last-child { border-bottom: none; }
+        .business-name { color: #333; }
+        .business-amount { color: #1A5F7A; font-weight: 600; }
+        .business-category { font-size: 10px; color: #999; }
+        .qr-section { text-align: center; margin: 20px 0; }
+        .qr-box { display: inline-block; padding: 10px; background: white; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .qr-box img { width: 100px; height: 100px; }
+        .qr-text { font-size: 9px; color: #999; margin-top: 8px; }
+        .footer { text-align: center; margin-top: 0; padding-top: 0; }
+        .thank-you { font-size: 12px; font-weight: bold; color: #1A5F7A; margin-bottom: 6px; }
+        .digital-note { font-size: 9px; color: #666; margin-bottom: 4px; }
+        .issue-date { font-size: 8px; color: #999; margin-top: 6px; }
+        .scope-badge { display: inline-block; background: #E8F0F3; color: #1A5F7A; font-size: 10px; padding: 2px 10px; border-radius: 12px; margin-left: 8px; }
+        @media print { body { background: white; padding: 0; } .receipt { box-shadow: none; border-radius: 0; } .watermark { opacity: 0.15; } }
     </style>
 </head>
 <body>
@@ -817,65 +742,49 @@ class ReceiptService:
         <div class="watermark">DIGITAL MICRO-LEVY SYSTEM</div>
         <div class="receipt-content">
             <div class="header">
-                <div class="logo">
-                    <span>DMS</span>
-                </div>
+                <div class="logo"><span>DMS</span></div>
                 <div class="system-title">DIGITAL MICRO-LEVY SYSTEM</div>
                 <div class="receipt-badge">OFFICIAL PAYMENT RECEIPT</div>
             </div>
-            
             <div class="receipt-number-row">
                 <span class="receipt-number-label">RECEIPT NUMBER</span>
                 <div class="receipt-number-value">{{ receipt_number }}</div>
             </div>
-            
             <div class="lines-container">
                 <div class="primary-line"></div>
                 <div class="secondary-line"></div>
             </div>
-            
             <div class="payment-details">
-                <div class="detail-row">
-                    <span class="detail-label">NAME :</span>
-                    <span class="detail-value">{{ trader_name }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">PHONE :</span>
-                    <span class="detail-value">{{ trader_phone }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">TRADER ID :</span>
-                    <span class="detail-value">{{ trader_id }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">AMOUNT :</span>
-                    <span class="detail-value">TZS {{ amount_formatted }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">METHOD :</span>
-                    <span class="detail-value">{{ payment_method_display }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">TRANSACTION ID :</span>
-                    <span class="detail-value">{{ transaction_id }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">DATE :</span>
-                    <span class="detail-value">{{ date_formatted }}</span>
-                </div>
-                <div class="detail-row">
-                    <span class="detail-label">STATUS :</span>
-                    <span class="detail-value">COMPLETED</span>
-                </div>
+                <div class="detail-row"><span class="detail-label">NAME :</span><span class="detail-value">{{ trader_name }}</span></div>
+                <div class="detail-row"><span class="detail-label">PHONE :</span><span class="detail-value">{{ trader_phone }}</span></div>
+                <div class="detail-row"><span class="detail-label">TRADER ID :</span><span class="detail-value">{{ trader_id }}</span></div>
+                <div class="detail-row"><span class="detail-label">AMOUNT :</span><span class="detail-value">TZS {{ amount_formatted }}</span></div>
+                <div class="detail-row"><span class="detail-label">SCOPE :</span><span class="detail-value">{{ payment_scope_display }} <span class="scope-badge">{{ business_count }} business(es)</span></span></div>
+                <div class="detail-row"><span class="detail-label">METHOD :</span><span class="detail-value">{{ payment_method_display }}</span></div>
+                <div class="detail-row"><span class="detail-label">TRANSACTION ID :</span><span class="detail-value">{{ transaction_id }}</span></div>
+                <div class="detail-row"><span class="detail-label">DATE :</span><span class="detail-value">{{ date_formatted }}</span></div>
+                <div class="detail-row"><span class="detail-label">STATUS :</span><span class="detail-value">COMPLETED</span></div>
             </div>
-            
+            <div class="business-breakdown">
+                <div class="business-breakdown-title">📋 Business Breakdown</div>
+                {% for business in business_breakdown %}
+                <div class="business-item">
+                    <span class="business-name">{{ business.name }} <span class="business-category">(Cat {{ business.category }})</span></span>
+                    <span class="business-amount">{{ business.amount|floatformat:0 }} TZS</span>
+                </div>
+                {% endfor %}
+                {% if business_breakdown|length == 0 %}
+                <div class="business-item">
+                    <span class="business-name">Single Business Payment</span>
+                </div>
+                {% endif %}
+            </div>
             <div class="qr-section">
                 <div class="qr-box">
                     <img src="data:image/png;base64,{{ qr_code_base64 }}" alt="QR Code">
                 </div>
                 <div class="qr-text">Scan to verify receipt authenticity</div>
             </div>
-            
             <div class="footer">
                 <div class="thank-you">Thank you for using DMS!</div>
                 <div class="digital-note">This is a digitally generated receipt.</div>
@@ -884,8 +793,7 @@ class ReceiptService:
         </div>
     </div>
 </body>
-</html>
-"""
+</html>"""
     
     @classmethod
     def _render_html_template(cls, receipt):
@@ -902,6 +810,7 @@ class ReceiptService:
             template_content = cls._get_embedded_html_template()
         
         html = template_content
+        
         placeholders = {
             '{{ receipt_number }}': str(context.get('receipt_number', '')),
             '{{ trader_name }}': str(context.get('trader_name', '')),
@@ -912,10 +821,46 @@ class ReceiptService:
             '{{ transaction_id }}': str(context.get('transaction_id', 'N/A')),
             '{{ date_formatted }}': str(context.get('date_formatted', '')),
             '{{ qr_code_base64 }}': str(context.get('qr_code_base64', '')),
+            '{{ payment_scope_display }}': str(context.get('payment_scope_display', 'Single Business')),
+            '{{ business_count }}': str(context.get('business_count', 0)),
         }
         
         for placeholder, value in placeholders.items():
             html = html.replace(placeholder, value)
+        
+        business_breakdown = context.get('business_breakdown', [])
+        business_html = ""
+        if business_breakdown:
+            for b in business_breakdown:
+                amount = b.get('amount', b.get('daily_levy', 0))
+                business_html += f"""
+                <div class="business-item">
+                    <span class="business-name">{b['name']} <span class="business-category">(Cat {b['category']})</span></span>
+                    <span class="business-amount">{amount:,.0f} TZS</span>
+                </div>
+                """
+        else:
+            business_html = """
+                <div class="business-item">
+                    <span class="business-name">Single Business Payment</span>
+                </div>
+            """
+        
+        html = html.replace('{% for business in business_breakdown %}', '')
+        html = html.replace('{% endfor %}', '')
+        html = html.replace('{% if business_breakdown|length == 0 %}', '')
+        html = html.replace('{% endif %}', '')
+        
+        import re
+        pattern = r'<div class="business-breakdown">.*?</div>'
+        match = re.search(pattern, html, re.DOTALL)
+        if match:
+            old_section = match.group(0)
+            new_section = f'''<div class="business-breakdown">
+                <div class="business-breakdown-title">📋 Business Breakdown</div>
+                {business_html}
+            </div>'''
+            html = html.replace(old_section, new_section)
         
         return html
     
@@ -1002,6 +947,25 @@ class ReceiptService:
             c.drawString(115, y, value)
             y -= 16
         
+        if receipt.payment:
+            business_breakdown = get_business_breakdown_for_receipt(receipt.payment)
+            if business_breakdown:
+                y -= 6
+                c.setFillColor(primary)
+                c.setFont('Helvetica-Bold', 8)
+                c.drawString(25, y, "BUSINESS BREAKDOWN:")
+                y -= 12
+                
+                c.setFillColor(text_grey)
+                c.setFont('Helvetica', 7)
+                for b in business_breakdown:
+                    levy = b.get('daily_levy', b.get('amount', 0))
+                    c.drawString(30, y, f"{b['name']} (Cat {b['category']})")
+                    c.drawRightString(width - 25, y, f"{levy:,.0f} TZS")
+                    y -= 10
+                
+                y -= 6
+        
         y -= 10
         
         qr = qrcode.QRCode(box_size=4, border=1)
@@ -1044,44 +1008,94 @@ class ReceiptService:
     
     @classmethod
     def generate_receipt(cls, payment_id):
-        payment = Payment.objects.select_related('trader', 'trader__user').get(id=payment_id)
+        try:
+            payment = Payment.objects.select_related('trader', 'trader__user').get(id=payment_id)
+        except Payment.DoesNotExist:
+            print(f"[ReceiptService] ❌ Payment {payment_id} not found")
+            return None
         
         existing_receipt = DigitalReceipt.objects.filter(payment=payment).first()
         if existing_receipt:
+            print(f"[ReceiptService] ✅ Receipt already exists: {existing_receipt.receipt_number}")
             return existing_receipt
         
-        receipt_number = cls._generate_receipt_number()
-        
-        receipt = DigitalReceipt.objects.create(
-            receipt_number=receipt_number,
-            trader=payment.trader,
-            payment=payment,
-            amount=payment.amount,
-            payment_method=payment.payment_method,
-            payment_type='daily',
-            transaction_id=payment.transaction_id or '',
-            checkout_id=payment.checkout_id or '',
-            status='completed',
-            generated_at=timezone.now(),
-            payment_date=payment.payment_for_date
-        )
-        
-        qr_image = cls._generate_qr_code(receipt_number)
-        if qr_image:
-            receipt.qr_code.save(f'qr_{receipt_number}.png', ContentFile(qr_image), save=False)
-        
-        pdf_content = cls.generate_pdf(receipt)
-        if pdf_content:
-            receipt.pdf_file.save(f'receipt_{receipt_number}.pdf', ContentFile(pdf_content), save=False)
-        
-        receipt.html_template = cls._render_html_template(receipt)
-        receipt.save()
-        
-        payment.receipt_number = receipt_number
-        payment.receipt_sent = True
-        payment.save(update_fields=['receipt_number', 'receipt_sent'])
-        
-        return receipt
+        try:
+            receipt_number = cls._generate_receipt_number()
+            
+            receipt = DigitalReceipt.objects.create(
+                receipt_number=receipt_number,
+                trader=payment.trader,
+                payment=payment,
+                amount=payment.amount,
+                payment_method=payment.payment_method,
+                payment_type='daily',
+                transaction_id=payment.transaction_id or '',
+                checkout_id=payment.checkout_id or '',
+                status='completed',
+                generated_at=timezone.now(),
+                payment_date=payment.payment_for_date
+            )
+            
+            print(f"[ReceiptService] ✅ Receipt record created: {receipt_number}")
+            
+            try:
+                qr_image = cls._generate_qr_code(receipt_number)
+                if qr_image:
+                    receipt.qr_code.save(f'qr_{receipt_number}.png', ContentFile(qr_image), save=False)
+                    print(f"[ReceiptService] ✅ QR code generated")
+            except Exception as e:
+                print(f"[ReceiptService] ⚠️ QR code generation error: {e}")
+            
+            try:
+                pdf_content = cls._generate_pdf(receipt)
+                if pdf_content:
+                    receipt.pdf_file.save(f'receipt_{receipt_number}.pdf', ContentFile(pdf_content), save=False)
+                    print(f"[ReceiptService] ✅ PDF generated")
+            except Exception as e:
+                print(f"[ReceiptService] ⚠️ PDF generation error: {e}")
+            
+            try:
+                receipt.html_template = cls._render_html_template(receipt)
+                print(f"[ReceiptService] ✅ HTML template generated")
+            except Exception as e:
+                print(f"[ReceiptService] ⚠️ HTML template generation error: {e}")
+            
+            receipt.save()
+            
+            payment.receipt_number = receipt_number
+            payment.receipt_sent = True
+            payment.save(update_fields=['receipt_number', 'receipt_sent'])
+            
+            print(f"[ReceiptService] ✅ Receipt {receipt_number} completed")
+            return receipt
+            
+        except Exception as e:
+            print(f"[ReceiptService] ❌ Receipt generation failed: {e}")
+            traceback.print_exc()
+            
+            try:
+                receipt_number = cls._generate_receipt_number()
+                receipt = DigitalReceipt.objects.create(
+                    receipt_number=receipt_number,
+                    trader=payment.trader,
+                    payment=payment,
+                    amount=payment.amount,
+                    payment_method=payment.payment_method,
+                    payment_type='daily',
+                    transaction_id=payment.transaction_id or '',
+                    checkout_id=payment.checkout_id or '',
+                    status='completed',
+                    generated_at=timezone.now(),
+                    payment_date=payment.payment_for_date
+                )
+                payment.receipt_number = receipt_number
+                payment.receipt_sent = True
+                payment.save(update_fields=['receipt_number', 'receipt_sent'])
+                print(f"[ReceiptService] ✅ Basic receipt created after error: {receipt_number}")
+                return receipt
+            except Exception as e2:
+                print(f"[ReceiptService] ❌ Even basic receipt failed: {e2}")
+                return None
     
     @classmethod
     def _generate_receipt_number(cls):
@@ -1102,6 +1116,13 @@ class ReceiptService:
         if not html_content:
             html_content = cls._render_html_template(receipt)
         
+        business_breakdown = []
+        if receipt.payment:
+            business_breakdown = get_business_breakdown_for_receipt(receipt.payment)
+            for b in business_breakdown:
+                if 'amount' not in b:
+                    b['amount'] = b.get('daily_levy', 0)
+        
         return {
             'success': True,
             'receipt': {
@@ -1120,10 +1141,56 @@ class ReceiptService:
                     'status': receipt.status,
                     'qr_code_url': receipt.qr_code.url if receipt.qr_code else None,
                     'pdf_url': receipt.pdf_file.url if receipt.pdf_file else None,
+                    'payment_scope': receipt.payment.payment_scope if receipt.payment else 'single',
+                    'payment_scope_display': receipt.payment.get_payment_scope_display() if receipt.payment else 'Single Business',
+                    'business_breakdown': business_breakdown,
+                    'business_count': len(business_breakdown),
                 },
                 'html': html_content
             }
         }
+    
+    # ============================================
+    # ✅ ADDED: send_notifications - Fallback method
+    # ============================================
+    
+    @classmethod
+    def send_notifications(cls, payment_id):
+        """
+        Send notifications for a payment (fallback when receipt_id is not available).
+        This is called from PaymentCallbackView when receipt generation fails.
+        """
+        try:
+            payment = Payment.objects.select_related('trader', 'trader__user').get(id=payment_id)
+            trader = payment.trader
+            amount = payment.amount
+            
+            business_breakdown = get_business_breakdown_for_receipt(payment)
+            business_names = [b['name'] for b in business_breakdown]
+            business_names_str = ", ".join(business_names) if business_names else "your business"
+            
+            print(f"[NOTIFICATIONS] Sending fallback notifications for payment: {payment_id}")
+            
+            subject = "Payment Successful ✅"
+            message = f'Your payment of {amount:,.0f} TZS for {business_names_str} has been completed successfully.'
+            
+            TraderNotificationService.send_notification(
+                trader=trader,
+                subject=subject,
+                message=message,
+                notification_type='success',
+                action_url='/trader/dashboard'
+            )
+            
+            print(f"[NOTIFICATIONS] Fallback notifications sent for payment: {payment_id}")
+            
+        except Exception as e:
+            print(f"[NOTIFICATIONS] Fallback notification error: {e}")
+            traceback.print_exc()
+    
+    # ============================================
+    # send_notifications_by_receipt - Original method
+    # ============================================
     
     @classmethod
     def send_notifications_by_receipt(cls, receipt_id):
@@ -1137,10 +1204,14 @@ class ReceiptService:
             receipt_number = receipt.receipt_number
             amount = payment.amount
             
+            business_breakdown = get_business_breakdown_for_receipt(payment)
+            business_names = [b['name'] for b in business_breakdown]
+            business_names_str = ", ".join(business_names) if business_names else "your business"
+            
             print(f"[NOTIFICATIONS] Sending notifications for receipt: {receipt_number}")
             
             subject = "Payment Successful ✅"
-            message = f'Your payment of {amount:,.0f} TZS has been completed successfully. Receipt: {receipt_number}'
+            message = f'Your payment of {amount:,.0f} TZS for {business_names_str} has been completed successfully. Receipt: {receipt_number}'
             
             TraderNotificationService.send_notification(
                 trader=trader,
@@ -1157,9 +1228,9 @@ class ReceiptService:
             traceback.print_exc()
 
 
-# ============================================
+# ============================================================================
 # TRADER NOTIFICATION SERVICE
-# ============================================
+# ============================================================================
 
 class TraderNotificationService:
     """
@@ -1216,6 +1287,15 @@ class TraderNotificationService:
                 receipt = DigitalReceipt.objects.filter(trader=trader).order_by('-generated_at').first()
                 
                 if payment and receipt:
+                    business_breakdown = get_business_breakdown_for_receipt(payment)
+                    if business_breakdown:
+                        business_info = "\n\nBusinesses Paid:\n"
+                        for b in business_breakdown:
+                            business_info += f"  - {b['name']}: {b.get('daily_levy', b.get('amount', 0)):,.0f} TZS (Cat {b['category']})\n"
+                        message_with_business = message + business_info
+                    else:
+                        message_with_business = message
+                    
                     EmailService.send_payment_confirmation(payment, receipt)
                 else:
                     NotificationService.send_email(
